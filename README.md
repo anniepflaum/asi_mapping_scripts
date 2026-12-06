@@ -344,3 +344,35 @@ Examples:
 - IPP brightness CSVs: `GIRAFF_ipps_brightness_series_20250209_083501_084410_step0p05.csv`
 - GIRAFF keograms: `GIRAFF_trajectory_keogram_green_20250209_083501_084410.png`
 - GNEISS keograms: `trajectory_keogram_green_101900_102848.png`
+
+### RGB maps
+
+Both map entry points accept `--color rgb` or `--color rbg` (an alias):
+
+```bash
+python map_asi_archive.py --color rbg --time 102400 --sites ARV BVR VEE --bounds traj
+python map_asi_archive_series.py --color rbg --start 102400 --end 102410 --step 1 --sites ARV BVR VEE --bounds traj
+```
+
+RGB is supported for GNEISS ARV/BVR/VEE using calibrated 6300, 5577,
+4278 channels. Red is geographically mapped at 180 km, then mapped along
+magnetic field lines with the date-specific ApexPy model to 110 km. Green
+and blue map directly to 110 km. Existing nearest-wins native ownership
+masks are applied independently at each channel's source altitude; a cell
+may therefore combine channels from different sites.
+
+A fixed regular longitude/latitude grid (900 cells on its longer physical
+axis) is shared by all three channels and all timestamps with the same bounds.
+Nearest native pixel sampling retains masked holes and limits edge coverage
+to the local pixel radius; it does not extrapolate missing channels. Cells
+are transparent unless all three sampled Rayleigh values are finite. Valid
+zero/negative background-subtracted values remain valid and are clipped only
+for display. The internal RGB array retains calibrated Rayleigh triplets;
+output is a composite PNG, without a scalar colorbar or extra data files.
+
+Display limits are computed separately for each channel using the existing
+reference-time normalization and `--vmax` percentile. `--colorbar-scale`
+selects linear or log stretching; `--no-shared-norm` uses each frame's valid
+RGB coverage instead. The existing fallback to per-frame normalization applies
+when reference data is unavailable. RGB always uses the shared raster,
+regardless of `--render-mode`. Geometry and lookup tables are cached per worker.

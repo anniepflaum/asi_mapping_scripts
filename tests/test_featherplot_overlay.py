@@ -3,6 +3,7 @@ from types import SimpleNamespace
 import matplotlib.pyplot as plt
 from matplotlib.colors import to_rgba
 import numpy as np
+import pytest
 
 from core.plotting import draw_featherplot, nearest_feather_vector_index, nearest_feather_vector_indices
 import map_asi_archive_series
@@ -45,16 +46,18 @@ def test_draw_uses_pale_noncurrent_vectors_and_saturated_nearest_vector():
     plt.close(fig)
 
 
-def test_series_passes_featherplot_flag_to_each_map_call():
+@pytest.mark.parametrize("source", ["e-b", "delta-b"])
+def test_series_passes_featherplot_flag_to_each_map_call(source):
     args = SimpleNamespace(
-        mission="GNEISS", color="green", red_wavelength="6300",
+        mission="GNEISS", date="20260210", color="green", red_wavelength="6300",
         colorbar_scale="log", vmax=99.0, render_mode="pcolormesh",
         rocket=None, sites=None, no_shared_norm=False, bounds=None,
         pretty=False, plot_receivers=False, plot_ipps=False,
-        plot_geodetic_traj=False, featherplot=True, plot_ezie=False, step=5.0,
+        hide_traj=True, plot_geodetic_traj=False, featherplot=source, plot_ezie=False, step=5.0,
     )
     result = map_asi_archive_series.build_map_args(args, "102400")
-    assert "--featherplot" in result
+    assert "--hide-traj" in result
+    assert f"--{source}-featherplot" in result
     assert result[result.index("--featherplot-highlight-count") + 1] == "5"
 
 
@@ -111,3 +114,25 @@ def test_five_nearest_vectors_follow_rocket_time():
     vectors = {"utc_seconds": np.arange(37240.0, 37254.0, 2.0)}
     selected = nearest_feather_vector_indices(vectors, "102046", 5)
     np.testing.assert_array_equal(selected, [3, 2, 4, 1, 5])
+
+
+@pytest.mark.parametrize('projected', [False, True])
+def test_feather_arrow_endpoints_match_map_coordinates(projected):
+    import cartopy.crs as ccrs
+    context = tiny_context()
+    vectors = context['397']['vectors']
+    fig = plt.figure()
+    projection = ccrs.AlbersEqualArea(central_longitude=-154, central_latitude=55, standard_parallels=(55,65))
+    ax = fig.add_subplot(projection=projection) if projected else fig.add_subplot()
+    transform = ccrs.PlateCarree() if projected else ax.transData
+    draw_featherplot(ax, context, '102050', transform)
+    tail = np.column_stack((vectors['longitude_deg'],vectors['latitude_deg']))
+    tip = tail + np.column_stack((vectors['dlon'],vectors['dlat']))
+    if projected:
+        tail = projection.transform_points(transform,tail[:,0],tail[:,1])[:,:2]
+        tip = projection.transform_points(transform,tip[:,0],tip[:,1])[:,:2]
+    for arrows,indices in zip(ax.collections, ([0,2],[1])):
+        np.testing.assert_allclose(arrows.get_offsets(),tail[indices])
+        np.testing.assert_allclose(np.column_stack((arrows.U,arrows.V)),(tip-tail)[indices])
+    fig.canvas.draw()
+    plt.close(fig)

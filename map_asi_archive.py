@@ -27,6 +27,8 @@ os.environ.setdefault("MPLCONFIGDIR", "/tmp/mplconfig")
 import argparse
 import datetime as dt
 import functools
+import h5py
+from pathlib import Path
 import time
 import matplotlib
 import numpy as np
@@ -77,7 +79,7 @@ _REFERENCE_NORM_CACHE = {}
 from core.missions import output_date_prefix
 
 
-def map_featherplot_geometry(apex, trajectory, vectors, target_height_km):
+def map_featherplot_geometry(apex, trajectory, vectors, target_height_km, source="e-b"):
     """Apex-map the trajectory and tails, then draw geographic EN arrows."""
     traj_lat, traj_lon, _ = apex.map_to_height(
         trajectory["latitude_deg"],
@@ -91,14 +93,19 @@ def map_featherplot_geometry(apex, trajectory, vectors, target_height_km):
         vectors["altitude_km"],
         target_height_km,
     )
-    dlon, dlat = velocity_to_degree_offsets(
-        tail_lat,
-        vectors["east_m_s"],
-        vectors["north_m_s"],
-        scale_seconds=160.0,
-        altitude_km=target_height_km,
-    )
+    if source == "delta-b":
+        from delta_b_fealtherplot import field_to_degree_offsets
+        dlon, dlat = field_to_degree_offsets(
+            tail_lat, vectors["east_nT"], vectors["north_nT"],
+            scale_m_per_nT=80.0, altitude_km=target_height_km,
+        )
+    else:
+        dlon, dlat = velocity_to_degree_offsets(
+            tail_lat, vectors["east_m_s"], vectors["north_m_s"],
+            scale_seconds=160.0, altitude_km=target_height_km,
+        )
     return {
+        "label": "ΔB" if source == "delta-b" else "ExB",
         "trajectory": {
             **trajectory,
             "latitude_deg": np.asarray(traj_lat, dtype=float),
@@ -115,26 +122,33 @@ def map_featherplot_geometry(apex, trajectory, vectors, target_height_km):
 
 
 @functools.lru_cache(maxsize=4)
-def cached_featherplot_context(color="green", date="20260210", step_seconds=1.0, map_alt_km=None):
+def cached_featherplot_context(color="green", date="20260210", step_seconds=5.0, map_alt_km=None, source="e-b"):
     """Load GNEISS vectors and place geographic EN arrows on mapped trajectories."""
+    if source not in {"e-b", "delta-b"}:
+        raise ValueError(f"Unknown featherplot source: {source}")
+    if source == "delta-b":
+        from delta_b_fealtherplot import DELTA_B_PATHS, load_delta_b, sample_vectors as sample_delta_b
+        paths, loader, sampler = DELTA_B_PATHS, load_delta_b, sample_delta_b
+    else:
+        paths, loader, sampler = EXB_PATHS, load_exb, sample_vectors
     apex = get_mission_apex(date)
     target_height_km = mapped_apex_height(color) if map_alt_km is None else map_alt_km
     context = {}
     for rocket in ("397", "398"):
         trajectory = load_trajectory(TRAJECTORY_PATHS[rocket], rocket)
-        flow = load_exb(EXB_PATHS[rocket], rocket)
+        flow = loader(paths[rocket], rocket)
         start_s, end_s = vector_time_window(rocket, 100.0, 500.0)
         targets = np.arange(
             np.ceil(start_s / step_seconds),
             np.floor(end_s / step_seconds) + 1,
         ) * step_seconds
-        vectors = sample_vectors(trajectory, flow, targets)
+        vectors = sampler(trajectory, flow, targets)
         vectors = {
             **vectors,
             "utc_seconds": vectors["time_s"] + TG_SECONDS_OF_DAY,
         }
         context[rocket] = map_featherplot_geometry(
-            apex, trajectory, vectors, target_height_km
+            apex, trajectory, vectors, target_height_km, source=source
         )
     return context
 
@@ -277,6 +291,135 @@ def calibrated_reference_norm_limits(
     return vmin, vmax
 
 
+@functools.lru_cache(maxsize=4)
+def inversion_map_metadata(path, color, size, mtime):
+    from traj_keogram import inversion_metadata
+    return inversion_metadata(path, color)
+
+
+@functools.lru_cache(maxsize=4)
+def inversion_map_frame(path, color, index, size, mtime):
+    from traj_keogram import INVERSION_PRODUCTS
+    with h5py.File(path, "r") as h5:
+        return np.asarray(h5[INVERSION_PRODUCTS[color][0]][index], dtype=float)
+
+
+def render_inversion_map(args, date, apex):
+    from traj_keogram import INVERSION_PRODUCTS, quantity_label
+    path = args.inversion_h5.resolve()
+    stat = path.stat()
+    signature = (stat.st_size, stat.st_mtime_ns)
+    altitude, lat, lon, seconds, completed, cadence = inversion_map_metadata(str(path), args.color, *signature)
+
+    def frame_at(time_arg):
+        target = (parse_date_and_time(date, time_arg) - dt.datetime(1970, 1, 1)).total_seconds()
+        index = int(np.argmin(np.abs(seconds - target)))
+        if not (seconds[0] <= target <= seconds[-1] and completed[index]
+                and abs(seconds[index] - target) <= cadence / 2 + 1e-6):
+            raise ValueError(f"No completed {args.color} inversion frame covers {date} {time_arg} in {path}")
+        return inversion_map_frame(str(path), args.color, index, *signature), index
+
+    frame, index = frame_at(args.time)
+    selected = set(site.upper() for site in args.sites)
+    with h5py.File(path, "r") as h5:
+        import json
+        codes = json.loads(h5.attrs['site_codes_json'])
+        unknown = selected - set(codes)
+        if unknown:
+            raise ValueError(f"Unknown inversion sites: {sorted(unknown)}; choose from {sorted(codes)}")
+        owner = np.asarray(h5['owner_site'])
+    mask = ~np.isfinite(lat) | ~np.isfinite(lon) | ~np.isin(owner, [codes[site] for site in selected])
+    skymaps = {"inversion": {"lat": lat, "lon": lon, "mask": mask, "extra_masks": {}}}
+    limits = None
+    if not args.no_shared_norm:
+        reference, _ = frame_at(reference_normalization_time(args.mission, date, args.time))
+        values = reference[~mask & np.isfinite(reference)]
+        norm_fn = compute_log_image_limits if args.colorbar_scale == "log" else compute_linear_image_limits
+        limits = norm_fn([values], upper_percentile=args.vmax)
+    suffix = f"_{args.featherplot.replace('-', '_')}_feather" if args.featherplot else ""
+    sites = '_'.join(sorted(selected))
+    output = Path(args.output) if args.output else mission_output_dir(args.mission, color=args.color, date=date) / f"inversion_{args.color}{suffix}_{sites}_{sanitize_time_for_filename(args.time)}.png"
+    source_time = (dt.datetime(1970, 1, 1) + dt.timedelta(seconds=float(seconds[index]))).isoformat()
+    print(f"Using {path.name}: {args.color} frame {index}, UTC {source_time}, altitude {altitude:g} km")
+    plot_map(
+        skymaps, {"inversion": frame}, output_path=output,
+        map_time=args.time, map_date=date, bounds=args.bounds, map_alt_km=altitude,
+        color=args.color, imgs_raw=None, norm_limits=limits,
+        colorbar_scale=args.colorbar_scale, colorbar_color="viridis",
+        shared_norm=not args.no_shared_norm, apex=apex,
+        plot_receivers=args.plot_receivers, plot_ipps=args.plot_ipps, pretty=args.pretty,
+        plot_geodetic_traj=args.plot_geodetic_traj,
+        hide_traj=args.hide_traj,
+        featherplot_highlight_count=args.featherplot_highlight_count,
+        featherplot_ctx=cached_featherplot_context(args.color, date, map_alt_km=altitude, source=args.featherplot) if args.featherplot else None,
+        plot_ezie=args.plot_ezie, mission=args.mission, upper_percentile=args.vmax,
+        colorbar_label=quantity_label(args.color),
+        channel_title=f"{args.color} · {path.name}\nInversion UTC {source_time}",
+        render_mode="pcolormesh" if args.render_mode == "auto" else args.render_mode,
+    )
+    return output
+
+
+@functools.lru_cache(maxsize=4)
+def cached_rgb_grid(sites, mission, date, bounds):
+    from core.rgb_mapping import project_red, build_rgb_lookup
+    geometry = {color: cached_skymaps(sites, color, mission, 180. if color == 'red' else 110.)
+                for color in ('red', 'green', 'blue')}
+    geometry['red'] = project_red(geometry['red'], get_mission_apex(date))
+    return build_rgb_lookup(geometry, bounds)
+
+
+def render_rgb_map(args, date, apex):
+    from core.rgb_mapping import CHANNELS, sample_rgb, display_rgba
+    sites = tuple(sorted(site.upper() for site in args.sites))
+    bounds = tuple(args.bounds or (-170., -135., 57.5, 72.))
+    grid = cached_rgb_grid(sites, args.mission, date, bounds)
+    images, limits = {}, {}
+    target = parse_date_and_time(date, args.time)
+    intervals = dict(red=FRAME_INTERVAL_SECONDS_RED, green=FRAME_INTERVAL_SECONDS_GREEN, blue=.90178)
+    for color in CHANNELS:
+        images[color] = {}
+        skymaps = cached_skymaps(sites, color, args.mission, 180. if color == 'red' else 110.)
+        for site in sites:
+            try:
+                candidates = get_site_tiff_candidates(site, date, color, mission=args.mission,
+                                                       red_wavelength=args.red_wavelength)
+                raw, _ = load_best_frame_from_tiffs(site, candidates, target,
+                                                    frame_interval=intervals[color], color=color)
+                images[color][site], _ = calibrate_image_for_map(site, raw, skymaps, color)
+            except Exception as exc:
+                print(f'{site} {color}: unavailable: {exc}', flush=True)
+        limits[color] = (None, None)
+        if not args.no_shared_norm:
+            limits[color] = cached_reference_norm_limits(
+                skymaps, sites, date, reference_normalization_time(args.mission, date, args.time),
+                color, intervals[color], args.colorbar_scale, args.mission, args.red_wavelength, args.vmax)
+    rgb = sample_rgb(images, grid)
+    valid = np.all(np.isfinite(rgb), axis=-1)
+    if not np.any(valid):
+        raise ValueError('No common valid RGB coverage for requested time/sites')
+    for index, color in enumerate(CHANNELS):
+        if limits[color][0] is None:
+            norm = compute_log_image_limits if args.colorbar_scale == 'log' else compute_linear_image_limits
+            limits[color] = norm([rgb[..., index][valid]], upper_percentile=args.vmax)
+    rgba = display_rgba(rgb, limits, args.colorbar_scale)
+    suffix = f"_{args.featherplot.replace('-', '_')}_feather" if args.featherplot else ''
+    render_suffix = '' if args.render_mode == 'auto' else f'_{args.render_mode}'
+    filename = (f"calibrated_rgb{suffix}_{'_'.join(sites)}_{output_date_prefix(args.mission, date)}"
+                f"{sanitize_time_for_filename(args.time)}{render_suffix}.png")
+    output = args.output or mission_output_dir(args.mission, color='rgb', date=date) / filename
+    print(f'Rendering RGB: {np.count_nonzero(valid)} valid shared-grid cells; limits (R): {limits}', flush=True)
+    plot_map({}, {'RGB': rgba}, output_path=output, map_time=args.time, map_date=date,
+             bounds=bounds, color='rgb', map_alt_km=110., rgb_image=rgba,
+             apex=apex, pretty=args.pretty, mission=args.mission,
+             plot_receivers=args.plot_receivers, plot_ipps=args.plot_ipps,
+             plot_geodetic_traj=args.plot_geodetic_traj, hide_traj=args.hide_traj,
+             plot_ezie=args.plot_ezie, featherplot_highlight_count=args.featherplot_highlight_count,
+             featherplot_ctx=cached_featherplot_context('green', date, map_alt_km=110., source=args.featherplot) if args.featherplot else None,
+             channel_title='RGB: red 180 km → Apex 110 km; green/blue 110 km')
+    return output
+
+
 def main(argv=None):
     """
     Main entry point: parses command-line arguments, loads skymaps, processes images for each site,
@@ -286,18 +429,21 @@ def main(argv=None):
     # --- Parse command-line arguments ---
     ap = argparse.ArgumentParser()
     ap.add_argument("--pretty", action='store_true')  # Use pretty Cartopy plotting
+    ap.add_argument("--date", default="20260210", help="UTC image date in YYYYMMDD format (default: 20260210)")
     ap.add_argument("--rocket", choices=["397", "398", "380", "381"], default=None, help="Rocket ID used to select the ASI image date")
     ap.add_argument("--time", required=True, type=str, default=dt.datetime.now(dt.UTC).strftime("%H%M%S"), help="Time for the ASI images (format: HHMMSS or HHMMSS.s)")
     ap.add_argument("--sites", nargs='*', default=None, help="List of sites to process (default: mission-specific sites)")
     ap.add_argument("--mission", choices=["GNEISS", "GIRAFF"], default=None, help="Mission dataset to use for trajectories and mission-specific site assets")
-    ap.add_argument("--color", choices=["green", "red", "blue"], default="green", help="ASI color channel; blue is 4278 Angstrom (GNEISS ARV/BVR/VEE)")
+    ap.add_argument("--color", type=lambda value: {"q": "Q", "e0": "E0", "rbg": "rgb"}.get(value.lower(), value.lower()), choices=["green", "red", "blue", "rgb", "Q", "E0"], default="green", help="ASI channel or saved GNEISS inversion Q (mW/m²) / E0 (eV); q/e0 accepted; rgb (alias rbg): red 180 km via Apex to 110 km, green/blue 110 km")
+    ap.add_argument("--inversion-h5", type=Path, default=Path("/Users/anniepflaum/lab317/asispectralinversion/outputs/gneiss_rgb_095000_103000_step0.9s.h5"), help="Saved combined inversion for Q/E0")
+    ap.add_argument("--output", type=Path, default=None, help="Output PNG path")
     ap.add_argument("--red-wavelength", choices=["6300", "8446"], default="6300", help="Red-channel wavelength directory to use; default preserves the 6300 workflow")
     ap.add_argument(
         "--bounds",
         nargs="+",
         metavar="BOUND",
         default=None,
-        help="Optional map bounds: lon_min lon_max lat_min lat_max, or 'traj' for lon [-150, -143], lat [65, 69.5]",
+        help="Optional map bounds: lon_min lon_max lat_min lat_max, or 'traj' for lon [-155, -138], lat [63.5, 71]",
     )
     ap.add_argument("--colorbar-scale", choices=["linear", "log"], default="log", help="Colorbar scaling for ASI intensity")
     ap.add_argument("--vmax", type=float, default=NORMALIZATION_UPPER_PERCENTILE, help="Upper percentile used as vmax for ASI normalization")
@@ -310,13 +456,11 @@ def main(argv=None):
     )
     ap.add_argument("--plot-receivers", action="store_true", help="Plot receiver locations from receivers.csv on the map")
     ap.add_argument("--plot-ipps", action="store_true", help="Plot receiver ionospheric pierce points on the map")
+    ap.add_argument("--hide-traj", action="store_true", help="Hide trajectory lines, payload markers, and the legend")
     ap.add_argument("--plot-geodetic-traj", dest="plot_geodetic_traj", action="store_true", help="Overlay the rocket trajectories in geodetic coordinates as blue traces")
-    ap.add_argument(
-        "--featherplot",
-        action="store_true",
-        default=False,
-        help="Overlay GNEISS geographic trajectories and ExB vectors; highlight the vector nearest map time",
-    )
+    feathers = ap.add_mutually_exclusive_group()
+    feathers.add_argument("--e-b-featherplot", dest="featherplot", action="store_const", const="e-b", help="Overlay GNEISS ExB vectors")
+    feathers.add_argument("--delta-b-featherplot", dest="featherplot", action="store_const", const="delta-b", help="Overlay GNEISS delta-B vectors")
     ap.add_argument("--plot-ezie", action="store_true", help="Overlay EZIE MEM trajectories mapped along magnetic field lines to 110 km")
     ap.add_argument(
         "--render-mode",
@@ -336,7 +480,7 @@ def main(argv=None):
         ap.error("--featherplot-highlight-count must be >= 1")
     if args.bounds is not None:
         if args.bounds == ["traj"]:
-            args.bounds = [-150.0, -143.0, 64.0, 69.5]
+            args.bounds = [-155.0, -138.0, 63.5, 71.0]
         else:
             if len(args.bounds) != 4:
                 ap.error("--bounds requires 'traj' or four numbers: LON_MIN LON_MAX LAT_MIN LAT_MAX")
@@ -346,29 +490,39 @@ def main(argv=None):
                 ap.error("--bounds requires 'traj' or four numbers: LON_MIN LON_MAX LAT_MIN LAT_MAX")
     shared_norm = not args.no_shared_norm
     try:
-        args.mission, date = resolve_mission_and_date(args.mission, args.rocket)
+        args.mission, _ = resolve_mission_and_date(args.mission, args.rocket)
+        if len(args.date) != 8 or not args.date.isdigit():
+            raise ValueError("--date must be a valid YYYYMMDD date")
+        dt.datetime.strptime(args.date, "%Y%m%d")
+        date = args.date
     except ValueError as exc:
         ap.error(str(exc))
     args.date = date
     apex = get_mission_apex(date)
     if args.sites is None:
         args.sites = default_sites(args.mission)
-    if args.color == "blue" and (args.mission != "GNEISS" or not set(map(str.upper, args.sites)).issubset({"ARV", "BVR", "VEE"})):
-        ap.error("--color blue currently supports only --mission GNEISS with sites ARV, BVR, VEE")
+    if args.color in {"blue", "rgb"} and (args.mission != "GNEISS" or not set(map(str.upper, args.sites)).issubset({"ARV", "BVR", "VEE"})):
+        ap.error("--color blue/rgb currently supports only --mission GNEISS with sites ARV, BVR, VEE")
     try:
         parse_hhmmss_fractional(args.time)
     except ValueError as exc:
         ap.error(f"--time {exc}")
-    if args.color == "red" and args.red_wavelength != "6300":
+    if args.color in {"red", "rgb"} and args.red_wavelength != "6300":
         ap.error("red calibration factors are currently configured for 6300 only; use --red-wavelength 6300")
     if args.featherplot and args.mission != "GNEISS":
-        ap.error("--featherplot is currently available only for --mission GNEISS")
+        ap.error("Featherplots are currently available only for --mission GNEISS")
     if args.bounds is not None:
         lon_min, lon_max, lat_min, lat_max = args.bounds
         if lon_min >= lon_max or lat_min >= lat_max:
             ap.error("--bounds must satisfy LON_MIN < LON_MAX and LAT_MIN < LAT_MAX")
     if not (NORMALIZATION_LOWER_PERCENTILE < args.vmax <= 100):
         ap.error(f"--vmax must be > {NORMALIZATION_LOWER_PERCENTILE:g} and <= 100")
+    if args.color in {"Q", "E0"}:
+        if args.mission != "GNEISS":
+            ap.error("Q/E0 require --mission GNEISS")
+        return render_inversion_map(args, date, apex)
+    if args.color == "rgb":
+        return render_rgb_map(args, date, apex)
     # --- Load geographic mapping for each ASI site ---
     selected_sites = set([s.upper() for s in args.sites])
     validate_color_and_sites(ap, args.mission, args.color, selected_sites, giraff_message_site="VEE TIFFs and PKR PNGs")
@@ -447,11 +601,13 @@ def main(argv=None):
     # --- Compose output path for mapped image, include plotting mode ---
     sites_str = '_'.join(sorted(selected_sites))
     color = args.color
-    feather_suffix = "_feather" if args.featherplot else ""
+    feather_suffix = f"_{args.featherplot.replace('-', '_')}_feather" if args.featherplot else ""
     render_suffix = "" if args.render_mode == "auto" else f"_{args.render_mode}"
     intensity_prefix = "calibrated"
     output_path = mission_output_dir(args.mission, color=args.color, date=date) / f"{intensity_prefix}_{color}{feather_suffix}_{sites_str}_{output_date_prefix(args.mission, date)}{time_token}.png"
 
+    if args.output is not None:
+        output_path = args.output
     # --- Run downstream plotting even if no TIFFs were found ---
     print(f"Rendering map to {output_path}...", flush=True)
     plot_map(
@@ -473,9 +629,10 @@ def main(argv=None):
         plot_ipps=args.plot_ipps,
         pretty=args.pretty,
         plot_geodetic_traj=args.plot_geodetic_traj,
+        hide_traj=args.hide_traj,
         featherplot_highlight_count=args.featherplot_highlight_count,
         featherplot_ctx=(
-            cached_featherplot_context(args.color, date, map_alt_km=args.red_alt)
+            cached_featherplot_context(args.color, date, map_alt_km=args.red_alt, source=args.featherplot)
             if args.featherplot else None
         ),
         plot_ezie=args.plot_ezie,

@@ -1,29 +1,35 @@
 #!/usr/bin/env python3
-"""Export ASI mapped brightness images and trajectory data to one NetCDF file."""
+"""Export merged, calibrated ASI maps on a regular geographic grid to HDF5."""
 
 import argparse
 import datetime as dt
 import json
+import os
+import multiprocessing
+from concurrent.futures import ProcessPoolExecutor, wait, FIRST_COMPLETED
+os.environ.setdefault("MPLCONFIGDIR", "/tmp/mplconfig")
 import sys
 from pathlib import Path
 
 import numpy as np
 import tifffile
-from netCDF4 import Dataset
+from scipy.spatial import cKDTree
+import h5py
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from core.constants import DEFAULT_GREEN_ALT_KM, FRAME_INTERVAL_SECONDS_GREEN
+from core.constants import FRAME_INTERVAL_SECONDS_GREEN, FRAME_INTERVAL_SECONDS_RED
+from core.calibration import calibrate_image_cached, calibration_metadata, exposure_time_s
 from core.masks import build_overlap_masks
-from core.missions import mission_output_dir, trajectory_configs, trajectory_display_labels
+from core.missions import mission_output_dir
 from core.paths import IMAGE_DIR
-from core.series_utils import count_steps, format_time_arg, load_tiff_frame_with_metadata, print_progress
+from core.series_utils import format_time_arg, load_tiff_frame_with_metadata, print_progress
 from core.skymaps import load_skymaps
 from core.time_utils import parse_date_and_time, sanitize_time_for_filename
 from core.tiff_utils import build_tiff_metadata, get_site_tiff_candidates
-from core.traj_utils import build_traj_lookup, lookup_traj_position
+from core.traj_utils import mapped_apex_height
 
 
 SITES = ("ARV", "VEE", "BVR")
@@ -38,32 +44,43 @@ FILL_VALUE = np.float32(np.nan)
 def parse_args():
     ap = argparse.ArgumentParser(
         description=(
-            "Build one native-grid GNEISS ASI map file from ASI_IMAGE_ROOT/green/{site} TIFF "
-            "chunks, including timestamps, mapped pixel coordinates, and trajectory data."
+            "Build one merged geographic GNEISS ASI map file from the selected channel TIFF "
+            "chunks, with UTC timestamps and matching latitude/longitude matrices."
         )
     )
     ap.add_argument("--date", default=DEFAULT_DATE, help="Image date as YYYYMMDD")
     ap.add_argument("--start", default=DEFAULT_START, help="Start time HHMMSS(.fraction)")
     ap.add_argument("--end", default=DEFAULT_END, help="End time HHMMSS(.fraction)")
     ap.add_argument("--step", type=float, default=DEFAULT_STEP_S, help="Output cadence in seconds")
-    ap.add_argument("--color", choices=("green",), default="green", help="ASI color channel")
+    ap.add_argument("--color", choices=("green", "red", "blue"), default="green", help="ASI color channel")
+    ap.add_argument("--grid-spacing-km", type=float, default=None, help="Geographic grid spacing at its center latitude; default: finest retained native pixel spacing")
+    ap.add_argument("--workers", type=int, default=4, help="Timestamp worker processes (default: 4); 1 for serial execution")
     ap.add_argument("--input-dir", type=Path, default=None, help="Input image root; default: ASI_IMAGE_ROOT/<color> with site subfolders")
-    ap.add_argument("--output", type=Path, default=None, help="Output NetCDF path")
+    ap.add_argument("--output", type=Path, default=None, help="Output HDF5 path")
     ap.add_argument(
         "--bounds",
         nargs=4,
         type=float,
         metavar=("LON_MIN", "LON_MAX", "LAT_MIN", "LAT_MAX"),
         default=None,
-        help="Optional metadata map bounds. Default derives from valid mapped ASI pixels.",
+        help="Geographic output grid bounds. Default derives from valid mapped ASI pixels.",
     )
-    ap.add_argument("--overwrite", action="store_true", help="Replace an existing output file")
-    return ap.parse_args()
+    ap.add_argument("--overwrite", action="store_false", help="Replace an existing output file")
+    args = ap.parse_args()
+    if args.grid_spacing_km is not None and (not np.isfinite(args.grid_spacing_km) or args.grid_spacing_km <= 0):
+        ap.error("--grid-spacing-km must be finite and positive")
+    if args.workers < 1:
+        ap.error("--workers must be >= 1")
+    if args.bounds is not None:
+        lo, hi, bottom, top = args.bounds
+        if not np.all(np.isfinite(args.bounds)) or lo >= hi or bottom >= top:
+            ap.error("--bounds must be finite and increasing")
+    return args
 
 
 def build_times(date, start, end, step_s):
-    if step_s <= 0:
-        raise ValueError("--step must be > 0")
+    if not np.isfinite(step_s) or step_s < 1e-6:
+        raise ValueError("--step must be finite and at least one microsecond")
     start_dt = parse_date_and_time(date, start)
     end_dt = parse_date_and_time(date, end)
     if end_dt < start_dt:
@@ -82,7 +99,7 @@ def default_output_path(args):
     start_token = sanitize_time_for_filename(args.start)
     end_token = sanitize_time_for_filename(args.end)
     step_token = f"{args.step:g}".replace(".", "p")
-    name = f"GNEISS_KAT_merged_{args.color}_{start_token}_{end_token}_step{step_token}s.nc"
+    name = f"GNEISS_KAT_merged_{args.color}_{start_token}_{end_token}_step{step_token}s.h5"
     return mission_output_dir("GNEISS", color=args.color, date=args.date) / name
 
 
@@ -105,13 +122,12 @@ def load_site_tiffs(input_root, date, color):
             override_dirs=site_search_dirs(input_root, site),
             mission="GNEISS",
         )
-        metadata = build_tiff_metadata(candidates, FRAME_INTERVAL_SECONDS_GREEN)
+        metadata = build_tiff_metadata(candidates, frame_interval(color))
         if not metadata:
             search_root = input_root if input_root is not None else IMAGE_DIR / color / site
             raise FileNotFoundError(f"No TIFFs found for {site} in {search_root}")
         first_path = metadata[0]["path"]
         with tifffile.TiffFile(first_path) as tif:
-            n_pages = len(tif.pages)
             shape = tif.pages[0].shape
             dtype = tif.pages[0].dtype
         tiffs[site] = {
@@ -149,169 +165,192 @@ def derive_bounds(skymaps, valid_masks):
     )
 
 
-def masked_site_frame(tiffs, site, valid_masks, sample_dt):
-    frame, _frame_info = load_tiff_frame_with_metadata(
-        site,
-        tiffs[site]["metadata"],
-        sample_dt,
-        frame_interval=FRAME_INTERVAL_SECONDS_GREEN,
+UTC_UNITS = "seconds since 1970-01-01 00:00:00 +00:00"
+
+
+def utc_seconds(time):
+    if time.tzinfo is None:
+        time = time.replace(tzinfo=dt.timezone.utc)
+    return time.timestamp()
+
+
+def frame_interval(color):
+    return {"green": FRAME_INTERVAL_SECONDS_GREEN, "red": FRAME_INTERVAL_SECONDS_RED, "blue": 0.90178}[color]
+
+
+def masked_site_frame(tiffs, site, valid_masks, sample_dt, skymaps, color, cache):
+    frame, frame_info = load_tiff_frame_with_metadata(
+        site, tiffs[site]["metadata"], sample_dt, frame_interval=frame_interval(color)
+    )
+    calibrated, background = calibrate_image_cached(
+        site, frame, skymaps[site]["mask"], color, frame_info["frame_time"], cache,
+        elevation=skymaps[site]["elev"],
     )
     masked = np.full(frame.shape, FILL_VALUE, dtype=np.float32)
-    valid = valid_masks[site] & np.isfinite(frame)
-    masked[valid] = frame[valid]
-    return masked
+    valid = valid_masks[site] & np.isfinite(calibrated)
+    masked[valid] = calibrated[valid]
+    return masked, frame_info["frame_time"], background["center"]
 
 
-def write_string_coord(ds, name, dim, values):
-    var = ds.createVariable(name, str, (dim,))
-    var[:] = np.asarray(values, dtype=object)
-    return var
+def initialize_worker(tiffs, valid_masks, skymaps, color):
+    global _worker_state
+    _worker_state = (tiffs, valid_masks, skymaps, color, {})
 
 
-def trajectory_data(times, color, date):
-    configs = trajectory_configs("GNEISS", date=date)
-    labels = trajectory_display_labels("GNEISS", date=date)
-    lookups = {cfg.key: build_traj_lookup(str(cfg.path), color=color, date=date) for cfg in configs}
-    n_rockets = len(configs)
-    n_times = len(times)
-    n_points = max(len(lookups[cfg.key]["lats"]) for cfg in configs)
-
-    path_lat = np.full((n_rockets, n_points), np.nan, dtype=np.float32)
-    path_lon = np.full((n_rockets, n_points), np.nan, dtype=np.float32)
-    path_time = np.full((n_rockets, n_points), np.nan, dtype=np.float32)
-    sample_lat = np.full((n_times, n_rockets), np.nan, dtype=np.float32)
-    sample_lon = np.full((n_times, n_rockets), np.nan, dtype=np.float32)
-
-    for rocket_idx, cfg in enumerate(configs):
-        lookup = lookups[cfg.key]
-        n = len(lookup["lats"])
-        path_lat[rocket_idx, :n] = np.asarray(lookup["lats"], dtype=np.float32)
-        path_lon[rocket_idx, :n] = np.asarray(lookup["lons"], dtype=np.float32)
-        path_time[rocket_idx, :n] = np.asarray(lookup["times"], dtype=np.float32)
-
-    for time_idx, sample_dt in enumerate(times):
-        time_arg = format_time_arg(sample_dt)
-        for rocket_idx, cfg in enumerate(configs):
-            mapped = lookup_traj_position(lookups[cfg.key], time_arg)
-            if mapped[0] is not None:
-                sample_lat[time_idx, rocket_idx] = mapped[0]
-                sample_lon[time_idx, rocket_idx] = mapped[1]
-
-    return {
-        "rocket_tags": [cfg.tag for cfg in configs],
-        "rocket_labels": [labels.get(cfg.key, cfg.label) for cfg in configs],
-        "path_lat": path_lat,
-        "path_lon": path_lon,
-        "path_time": path_time,
-        "sample_lat": sample_lat,
-        "sample_lon": sample_lon,
-        "source_paths": {cfg.tag: str(cfg.path) for cfg in configs},
-    }
+def process_timestamp(job):
+    index, sample_dt = job
+    tiffs, valid_masks, skymaps, color, cache = _worker_state
+    try:
+        results = [masked_site_frame(tiffs, site, valid_masks, sample_dt, skymaps, color, cache) for site in SITES]
+    except Exception as exc:
+        raise RuntimeError(f"Timestamp {sample_dt.isoformat()} UTC failed: {exc}") from exc
+    return index, np.stack([r[0] for r in results]), [r[1] for r in results], [r[2] for r in results]
 
 
-def write_netcdf(path, args, times, skymaps, valid_masks, tiffs, traj, bounds):
+def iter_timestamp_frames(times, tiffs, valid_masks, skymaps, color, workers):
+    """Bound pending images; only the parent process writes HDF5."""
+    workers = min(workers, len(times))
+    state = (tiffs, valid_masks, skymaps, color)
+    if workers == 1:
+        initialize_worker(*state)
+        for job in enumerate(times):
+            yield process_timestamp(job)
+        return
+    names = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB_MAXIMUM_THREADS")
+    previous = {key: os.environ.get(key) for key in names}
+    try:
+        for key in names:
+            os.environ[key] = "1"
+        with ProcessPoolExecutor(max_workers=workers, mp_context=multiprocessing.get_context("spawn"),
+                                 initializer=initialize_worker, initargs=state) as pool:
+            jobs = iter(enumerate(times))
+            pending = {pool.submit(process_timestamp, job) for job in [next(jobs) for _ in range(workers)]}
+            try:
+                while pending:
+                    done, pending = wait(pending, return_when=FIRST_COMPLETED)
+                    for future in done:
+                        yield future.result()
+                        job = next(jobs, None)
+                        if job is not None:
+                            pending.add(pool.submit(process_timestamp, job))
+            finally:
+                for future in pending:
+                    future.cancel()
+    finally:
+        for key, value in previous.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
+def build_merged_grid(skymaps, valid_masks, bounds, spacing_km=None):
+    """Build a geographic grid and fixed nearest-native-pixel lookup.
+
+    Query all finite native coordinates, including masked pixels, so masked
+    regions cannot be filled by reaching into a different part of a camera.
+    Limit each match to the local pixel diagonal to avoid extrapolating edges.
+    """
+    lon_min, lon_max, lat_min, lat_max = bounds
+    cos_lat = np.cos(np.deg2rad((lat_min + lat_max) / 2))
+    native = {}
+    finest = np.inf
+    for site in SITES:
+        lat, lon = np.asarray(skymaps[site]["lat"]), np.asarray(skymaps[site]["lon"])
+        x, y = lon * 111.32 * cos_lat, lat * 111.32
+        finite = np.isfinite(x) & np.isfinite(y)
+        radius = np.zeros(lat.shape)
+        for axis in (0, 1):
+            left, right = [slice(None)] * 2, [slice(None)] * 2
+            left[axis], right[axis] = slice(None, -1), slice(1, None)
+            left, right = tuple(left), tuple(right)
+            distance = np.hypot(x[right] - x[left], y[right] - y[left])
+            retained = valid_masks[site][left] & valid_masks[site][right] & np.isfinite(distance) & (distance > 1e-6)
+            if np.any(retained):
+                finest = min(finest, float(np.min(distance[retained])))
+            distance = np.where(np.isfinite(distance), distance, 0.)
+            radius[left] = np.maximum(radius[left], distance)
+            radius[right] = np.maximum(radius[right], distance)
+        native[site] = (x, y, finite, radius / np.sqrt(2))
+    if spacing_km is None:
+        spacing_km = finest
+    if not np.isfinite(spacing_km) or spacing_km <= 0:
+        raise ValueError("Unable to determine a valid grid spacing")
+    nx = max(2, int(np.ceil((lon_max - lon_min) * 111.32 * cos_lat / spacing_km)) + 1)
+    ny = max(2, int(np.ceil((lat_max - lat_min) * 111.32 / spacing_km)) + 1)
+    lon, lat = np.meshgrid(np.linspace(lon_min, lon_max, nx), np.linspace(lat_min, lat_max, ny))
+    coords = np.column_stack((lon.ravel() * 111.32 * cos_lat, lat.ravel() * 111.32))
+    owner = np.full(coords.shape[0], -1, dtype=np.int8)
+    source_pixel = np.zeros(coords.shape[0], dtype=np.int64)
+    best_distance = np.full(coords.shape[0], np.inf)
+    for site_index, site in enumerate(SITES):
+        x, y, finite, radius = native[site]
+        flat = np.flatnonzero(finite)
+        tree = cKDTree(np.column_stack((x.ravel()[flat], y.ravel()[flat])))
+        # Bound temporary query arrays for full-resolution grids.
+        for start in range(0, len(coords), 250000):
+            stop = min(start + 250000, len(coords))
+            distance, indices = tree.query(coords[start:stop])
+            pixels = flat[indices]
+            take = (valid_masks[site].ravel()[pixels] & (distance <= radius.ravel()[pixels])
+                    & (distance < best_distance[start:stop]))
+            selected = np.flatnonzero(take) + start
+            owner[selected] = site_index
+            source_pixel[selected] = pixels[take]
+            best_distance[selected] = distance[take]
+    return lat, lon, owner, source_pixel, spacing_km
+
+
+def merge_timestamp(images, grid):
+    lat, _lon, owner, source_pixel, _spacing = grid
+    merged = np.full(owner.shape, np.nan, dtype=np.float32)
+    for site_index in range(len(SITES)):
+        selected = owner == site_index
+        merged[selected] = images[site_index].ravel()[source_pixel[selected]]
+    return merged.reshape(lat.shape)
+
+
+def write_hdf5(path, args, times, skymaps, valid_masks, tiffs, bounds):
     if path.exists() and not args.overwrite:
         raise FileExistsError(f"Output already exists: {path} (use --overwrite to replace it)")
+    grid = build_merged_grid(skymaps, valid_masks, bounds, args.grid_spacing_km)
+    lat, lon, _owner, _pixels, spacing = grid
+    ny, nx = lat.shape
+    print(f"Merged geographic grid: {ny} x {nx}; nominal spacing {spacing:g} km")
     path.parent.mkdir(parents=True, exist_ok=True)
-    y_size, x_size = tiffs[SITES[0]]["shape"]
-
-    with Dataset(path, "w", format="NETCDF4") as ds:
-        ds.createDimension("time", len(times))
-        ds.createDimension("site", len(SITES))
-        ds.createDimension("y", y_size)
-        ds.createDimension("x", x_size)
-        ds.createDimension("rocket", len(traj["rocket_tags"]))
-        ds.createDimension("trajectory_point", traj["path_lat"].shape[1])
-
-        time_seconds = np.asarray([(time - times[0]).total_seconds() for time in times], dtype=np.float64)
-        time_var = ds.createVariable("time", "f8", ("time",))
-        time_var[:] = time_seconds
-        time_var.units = f"seconds since {times[0].isoformat()}"
-        time_var.calendar = "proleptic_gregorian"
-        time_var.long_name = "requested output timestamp"
-
-        write_string_coord(ds, "time_iso", "time", [time.isoformat() for time in times])
-        write_string_coord(ds, "site", "site", SITES)
-        write_string_coord(ds, "rocket", "rocket", traj["rocket_tags"])
-        write_string_coord(ds, "rocket_label", "rocket", traj["rocket_labels"])
-
-        lat_var = ds.createVariable("lat", "f4", ("site", "y", "x"), fill_value=FILL_VALUE, zlib=True, complevel=4, shuffle=True)
-        lon_var = ds.createVariable("lon", "f4", ("site", "y", "x"), fill_value=FILL_VALUE, zlib=True, complevel=4, shuffle=True)
-        valid_var = ds.createVariable("valid_mask", "i1", ("site", "y", "x"), zlib=True, complevel=4, shuffle=True)
-        site_lat_var = ds.createVariable("site_lat", "f4", ("site",))
-        site_lon_var = ds.createVariable("site_lon", "f4", ("site",))
-
-        for site_idx, site in enumerate(SITES):
-            lat = np.asarray(skymaps[site]["lat"], dtype=np.float32)
-            lon = np.asarray(skymaps[site]["lon"], dtype=np.float32)
-            valid = valid_masks[site]
-            lat_out = np.full(lat.shape, FILL_VALUE, dtype=np.float32)
-            lon_out = np.full(lon.shape, FILL_VALUE, dtype=np.float32)
-            lat_out[valid] = lat[valid]
-            lon_out[valid] = lon[valid]
-            lat_var[site_idx, :, :] = lat_out
-            lon_var[site_idx, :, :] = lon_out
-            valid_var[site_idx, :, :] = valid.astype(np.int8)
-            site_lat_var[site_idx] = np.float32(skymaps[site]["site_lat"])
-            site_lon_var[site_idx] = np.float32(skymaps[site]["site_lon"])
-
-        lat_var.units = "degrees_north"
-        lon_var.units = "degrees_east"
-        lat_var.long_name = "mapped ASI pixel latitude"
-        lon_var.long_name = "mapped ASI pixel longitude"
-        valid_var.long_name = "pixels retained for the main merged map after base and overlap masks"
-        site_lat_var.units = "degrees_north"
-        site_lon_var.units = "degrees_east"
-
-        compression = {"zlib": True, "complevel": 4, "shuffle": True}
-        brightness = ds.createVariable("brightness", "f4", ("time", "site", "y", "x"), fill_value=FILL_VALUE, **compression)
-        brightness.units = "raw_counts"
-        brightness.long_name = "mapped ASI brightness on each native camera grid"
-        brightness.merge_method = "same as map_asi_archive.py main map: native site grids with base mask and overlap masks applied; no regular-grid resampling"
-
-        for name, data, dims, units, long_name in (
-            ("trajectory_path_lat", traj["path_lat"], ("rocket", "trajectory_point"), "degrees_north", "full mapped trajectory latitude"),
-            ("trajectory_path_lon", traj["path_lon"], ("rocket", "trajectory_point"), "degrees_east", "full mapped trajectory longitude"),
-            ("trajectory_path_time", traj["path_time"], ("rocket", "trajectory_point"), "s", "trajectory flight time since launch"),
-            ("trajectory_sample_lat", traj["sample_lat"], ("time", "rocket"), "degrees_north", "mapped trajectory latitude at each ASI timestamp"),
-            ("trajectory_sample_lon", traj["sample_lon"], ("time", "rocket"), "degrees_east", "mapped trajectory longitude at each ASI timestamp"),
+    with h5py.File(path, "w" if args.overwrite else "x") as h5:
+        h5.attrs.update(format="gneiss_kat_merged_map", schema_version="4.0", mission="GNEISS",
+                        color=args.color, map_alt_km=float(mapped_apex_height(args.color)),
+                        timezone="UTC", grid_spacing_km=spacing,
+                        spatial_layout="regular_geographic_grid", processing_complete=0,
+                        resampling="nearest native pixel; fixed overlap masks; no temporal interpolation",
+                        calibration_json=json.dumps(calibration_metadata(SITES, args.color), sort_keys=True),
+                        bounds=json.dumps(list(bounds)),
+                        source_tiffs=json.dumps({site: [str(p) for p in tiffs[site]["paths"]] for site in SITES}),
+                        cadence_seconds=float(args.step))
+        time_var = h5.create_dataset("time", data=[utc_seconds(t) for t in times])
+        time_var.attrs.update(units=UTC_UNITS, timezone="UTC", standard_name="time")
+        options = dict(compression="gzip", compression_opts=4, shuffle=True)
+        for name, values, units in (("lat", lat, "degrees_north"), ("lon", lon, "degrees_east")):
+            var = h5.create_dataset(name, data=values, **options)
+            var.attrs.update(units=units, dimensions="y,x")
+        brightness = h5.create_dataset("brightness", shape=(len(times), ny, nx), dtype="f4",
+                                       chunks=(1, min(ny, 256), min(nx, 256)), fillvalue=np.nan, **options)
+        brightness.attrs.update(units="Rayleighs", dimensions="time,y,x", coordinates="time lat lon")
+        for completed, (index, images, _source_times, _backgrounds) in enumerate(
+            iter_timestamp_frames(times, tiffs, valid_masks, skymaps, args.color, args.workers), start=1
         ):
-            var = ds.createVariable(name, "f4", dims, fill_value=FILL_VALUE, **compression)
-            var[:] = data
-            var.units = units
-            var.long_name = long_name
-
-        total_steps = count_steps(times[0], times[-1], args.step)
-        for frame_idx, sample_dt in enumerate(times):
-            print_progress(frame_idx, total_steps, format_time_arg(sample_dt))
-            for site_idx, site in enumerate(SITES):
-                brightness[frame_idx, site_idx, :, :] = masked_site_frame(tiffs, site, valid_masks, sample_dt)
-        print_progress(len(times), total_steps, format_time_arg(times[-1]))
-
-        ds.title = "GNEISS KAT mapped ASI brightness images and trajectories"
-        ds.mission = "GNEISS"
-        ds.color = args.color
-        ds.map_alt_km = float(DEFAULT_GREEN_ALT_KM)
-        ds.requested_start_time = parse_date_and_time(args.date, args.start).isoformat()
-        ds.requested_end_time = parse_date_and_time(args.date, args.end).isoformat()
-        ds.start_time = times[0].isoformat()
-        ds.end_time = times[-1].isoformat()
-        ds.cadence_seconds = float(args.step)
-        ds.bounds = json.dumps({"lon_min": bounds[0], "lon_max": bounds[1], "lat_min": bounds[2], "lat_max": bounds[3]})
-        ds.sites = ",".join(SITES)
-        ds.site_codes = json.dumps(SITE_CODES)
-        ds.native_image_shape = json.dumps({"y": y_size, "x": x_size})
-        ds.spatial_layout = "native_site_pixel_grids"
-        ds.source_tiffs = json.dumps({site: [str(path) for path in info["paths"]] for site, info in tiffs.items()}, sort_keys=True)
-        ds.source_tiff_frame_counts = json.dumps({site: int(info["n_pages"]) for site, info in tiffs.items()}, sort_keys=True)
-        ds.trajectory_sources = json.dumps(traj["source_paths"], sort_keys=True)
-        ds.history = "created by kat_mapped.py"
+            brightness[index] = merge_timestamp(images, grid)
+            print_progress(completed, len(times), format_time_arg(times[index]))
+        h5.attrs["processing_complete"] = 1
 
 
 def main():
     args = parse_args()
-    input_root = args.input_dir or IMAGE_DIR / args.color
+    input_root = args.input_dir
     output_path = args.output or default_output_path(args)
+    if output_path.suffix.lower() not in {".h5", ".hdf5"}:
+        output_path = output_path.with_suffix(".h5")
     times = build_times(args.date, args.start, args.end, args.step)
     tiffs = load_site_tiffs(input_root, args.date, args.color)
 
@@ -319,12 +358,12 @@ def main():
     build_overlap_masks(skymaps)
     valid_masks = {site: valid_site_mask(skymaps[site]) for site in SITES}
     bounds = tuple(args.bounds) if args.bounds is not None else derive_bounds(skymaps, valid_masks)
-    traj = trajectory_data(times, args.color, args.date)
     y_size, x_size = tiffs[SITES[0]]["shape"]
 
-    print(f"Writing KAT ASI mapped image NetCDF to {output_path}")
+    print(f"Processing timestamps with {min(args.workers, len(times))} worker(s)")
+    print(f"Writing KAT ASI mapped image HDF5 to {output_path}")
     print(f"Native grids: {len(SITES)} sites x {y_size} y x {x_size} x, {len(times)} timestamps")
-    write_netcdf(output_path, args, times, skymaps, valid_masks, tiffs, traj, bounds)
+    write_hdf5(output_path, args, times, skymaps, valid_masks, tiffs, bounds)
     print(f"Wrote {output_path}")
 
 

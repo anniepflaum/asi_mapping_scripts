@@ -57,6 +57,89 @@ from core.traj_utils import build_traj_lookup, lookup_traj_geodetic_position, ma
 from core.missions import output_date_prefix
 
 
+from traj_keogram import (
+    DEFAULT_INVERSION_H5, INVERSION_PRODUCTS, inversion_metadata,
+    quantity_units, quantity_label, build_site_sampler, sample_profile_from_site,
+)
+from scipy.spatial import Delaunay
+from core.magnetic import get_mission_apex
+
+
+class InversionIPPSampler:
+    """Sample saved combined products without extrapolating time or grid coverage."""
+
+    def __init__(self, path, color, target_altitude_km=None, date="20260210"):
+        self.path, self.color = path, color
+        self.info = inversion_metadata(path, color)
+        self.altitude, lat, lon, self.seconds, self.completed, self.cadence = self.info
+        self.source_altitude = self.altitude
+        self.altitude = self.source_altitude if target_altitude_km is None else float(target_altitude_km)
+        if not np.isfinite(self.altitude) or self.altitude <= 0:
+            raise ValueError("IPP altitude must be finite and positive")
+        self.apex_remapped = self.altitude != self.source_altitude
+        if self.apex_remapped:
+            # Change only grid coordinates; keep the saved product values intact.
+            valid = np.isfinite(lat) & np.isfinite(lon)
+            mapped_lat, mapped_lon = np.full(lat.shape, np.nan), np.full(lon.shape, np.nan)
+            apex = get_mission_apex(date)
+            mapped_lat[valid], mapped_lon[valid], _ = apex.map_to_height(
+                lat[valid], lon[valid], self.source_altitude, self.altitude
+            )
+            lat, lon = mapped_lat, mapped_lon
+        valid = np.isfinite(lat) & np.isfinite(lon)
+        self.sampler = build_site_sampler({"inversion": {"lat": lat, "lon": lon, "mask": ~valid}}, "inversion")
+        self.hull = Delaunay(np.column_stack((lon[valid], lat[valid])))
+        self.cached_index, self.frame, self.frame_index = None, None, -1
+
+    def select_time(self, time):
+        target = (time - dt.datetime(1970, 1, 1)).total_seconds()
+        index = int(np.argmin(np.abs(self.seconds - target)))
+        usable = (self.seconds[0] <= target <= self.seconds[-1] and self.completed[index]
+                  and abs(self.seconds[index] - target) <= self.cadence / 2 + 1e-6)
+        self.frame_index = index if usable else -1
+        if usable and index != self.cached_index:
+            with h5py.File(self.path, "r") as h5:
+                self.frame = np.asarray(h5[INVERSION_PRODUCTS[self.color][0]][index], dtype=float)
+            self.cached_index = index
+
+    def sample(self, latitude, longitude):
+        if self.frame_index < 0 or not np.all(np.isfinite([latitude, longitude])):
+            return None
+        if self.hull.find_simplex([[longitude, latitude]])[0] < 0:
+            return None
+        values, _ = sample_profile_from_site(
+            self.frame, self.sampler, np.array([latitude]), np.array([longitude])
+        )
+        if not np.isfinite(values[0]):
+            return None
+        return {"brightness": float(values[0]), "site": "inversion", "percentile": None}
+
+
+def wavelet_calibrate_cached(site, image, skymap, color, frame_key, cache):
+    """Match gneiss_rgb.py native-image BayesShrink before Rayleigh conversion."""
+    from asi_shared.background import physical_offsky_mask, estimate_scalar_background
+    from skimage.restoration import cycle_spin, denoise_wavelet
+
+    key = (frame_key, color, id(skymap))
+    if site in cache and cache[site][0] == key:
+        return cache[site][1]
+    background_mask = physical_offsky_mask(
+        skymap["elev"], edge_buffer_px=BACKGROUND_EDGE_BUFFER_PX
+    )
+    background, sigma, _ = estimate_scalar_background(image, background_mask)
+    invalid = ~np.isfinite(skymap["lat"]) | ~np.isfinite(skymap["lon"])
+    filled = np.where(invalid | ~np.isfinite(image), background, image)
+    prepared = cycle_spin(
+        filled, func=denoise_wavelet, max_shifts=4 if color == "blue" else 3,
+        func_kw={"sigma": sigma, "method": "BayesShrink", "mode": "soft", "rescale_sigma": True},
+        workers=1, channel_axis=None,
+    )
+    prepared[invalid] = np.nan
+    calibrated = (prepared - background) / exposure_time_s(color) * calibration_factor(site, color)
+    cache[site] = (key, calibrated)
+    return calibrated
+
+
 def receiver_suffix(receivers, all_receivers):
     selected = [receiver["acronym"] for receiver in receivers]
     available = sorted(receiver["acronym"] for receiver in all_receivers)
@@ -125,7 +208,7 @@ def rocket_is_above_ipp(rocket_geo, ipp_height_km):
     )
 
 
-def compute_receiver_ipp_samples(receivers, rocket_geo, skymaps, imgs_calibrated, ipp_height_km):
+def compute_receiver_ipp_samples(receivers, rocket_geo, skymaps, imgs_calibrated, ipp_height_km, inversion_sampler=None):
     samples = []
     if not receivers or not rocket_is_above_ipp(rocket_geo, ipp_height_km):
         for receiver in receivers:
@@ -149,7 +232,7 @@ def compute_receiver_ipp_samples(receivers, rocket_geo, skymaps, imgs_calibrated
             rockcoords="geo",
             height=ipp_height_km,
         )
-        brightness_sample = best_rocket_brightness(
+        brightness_sample = inversion_sampler.sample(float(ipp_lat), float(ipp_lon)) if inversion_sampler is not None else best_rocket_brightness(
             float(ipp_lat),
             float(ipp_lon),
             skymaps,
@@ -196,7 +279,10 @@ def write_hdf5(
         h5.attrs["schema_version"] = "1.0"
         h5.attrs["mission"] = mission
         h5.attrs["color"] = color
-        h5.attrs["brightness_units"] = "Rayleighs"
+        h5.attrs["brightness_units"] = quantity_units(color)
+        h5.attrs["quantity"] = color
+        if color in INVERSION_PRODUCTS:
+            h5.create_dataset("inversion_frame_index", data=[row["inversion_frame_index"] for row in rows])
         # These names describe the same physical layer and must stay identical.
         h5.attrs["auroral_layer_height_km"] = layer_height_km
         h5.attrs["ipp_height_km"] = layer_height_km
@@ -222,7 +308,7 @@ def write_hdf5(
                 for dataset_name, field_suffix, units in (
                     ("latitude_deg", "lat", "degrees_north"),
                     ("longitude_deg", "lon", "degrees_east"),
-                    ("brightness", "brightness", "Rayleighs"),
+                    ("brightness", "brightness", quantity_units(color)),
                     ("percentile", "percentile", "percent"),
                 ):
                     dataset = group.create_dataset(
@@ -275,7 +361,7 @@ def load_hdf5_plot_rows(path, receivers, rocket_labels):
     return rows, ipp_height_km
 
 
-def plot_ipps_timeseries(times, rows, receivers, rocket_labels, output_path, title):
+def plot_ipps_timeseries(times, rows, receivers, rocket_labels, output_path, title, quantity="green"):
     if not times:
         raise ValueError("No rows with iso_time were collected")
 
@@ -297,7 +383,7 @@ def plot_ipps_timeseries(times, rows, receivers, rocket_labels, output_path, tit
             all_brightnesses.extend(value for value in brightnesses if value is not None and np.isfinite(value) and value > 0)
             ax.plot(times, brightnesses, linewidth=1.0, color=color, label=acronym)
             ax.set_yscale("log")
-            ax.set_ylabel(f"{rocket_label} brightness (Rayleighs)")
+            ax.set_ylabel(f"{rocket_label} {quantity_label(quantity)}")
             ax.grid(True, alpha=0.3)
 
     if all_brightnesses:
@@ -328,13 +414,15 @@ def main():
     ap.add_argument("--sites", nargs="*", default=None, help="Sites to include")
     ap.add_argument("--mission", choices=["GNEISS", "GIRAFF"], default="GNEISS", help="Mission dataset to use")
     ap.add_argument("--receivers", nargs="*", default=None, help="Receiver acronyms to include in the HDF5 file and plot")
-    ap.add_argument("--color", choices=["green", "red", "blue"], default="green", help="ASI color channel; blue is 4278 Angstrom (GNEISS ARV/BVR/VEE)")
+    ap.add_argument("--color", type=lambda value: {"q": "Q", "e0": "E0"}.get(value.lower(), value.lower()), choices=["green", "red", "blue", "Q", "E0"], default="green", help="ASI channel or saved inversion Q (mW/m²) / E0 (eV); accepts q/e0 too")
     ap.add_argument(
         "--auroral-layer-height-km",
         type=float,
         default=None,
-        help="Auroral layer and IPP height in km; defaults to 110 for green/blue and 180 for red",
+        help="IPP height in km; 110 for green/blue, 180 for red; Q/E0 default to the saved altitude and Apex-map the grid when overridden",
     )
+    ap.add_argument("--wavelet-denoising", action="store_true", help="Denoise native images using the RGB inversion cycle-spun BayesShrink method (red/green: 3 shifts; blue: 4)")
+    ap.add_argument("--inversion-h5", type=Path, default=DEFAULT_INVERSION_H5, help="Saved combined inversion used for Q/E0")
     ap.add_argument("--output", default=None, help="Output HDF5 path")
     ap.add_argument("--no-plot", action="store_true", help="Write the HDF5 file only and skip the PNG plot")
     ap.add_argument(
@@ -344,6 +432,12 @@ def main():
         help="Skip generation and plot from the existing HDF5 file instead",
     )
     args = ap.parse_args()
+    if args.wavelet_denoising:
+        try:
+            import pywt
+            from skimage.restoration import cycle_spin, denoise_wavelet
+        except ImportError as exc:
+            ap.error(f"Wavelet denoising requires PyWavelets and scikit-image: {exc}")
     args.mission = args.mission.upper()
     args.date = default_date(args.mission)
     default_start, default_end = default_time_range(args.mission, args.date)
@@ -353,26 +447,39 @@ def main():
         args.end = default_end
     if args.sites is None:
         args.sites = default_sites(args.mission, include_pkr=True)
-    validate_color_and_sites(ap, args.mission, args.color, args.sites)
-    calibrated_sites, unsupported_sites = partition_calibrated_sites(
-        [site.upper() for site in args.sites],
-        args.color,
-    )
-    if unsupported_sites:
-        print(
-            f"Skipping sites without {args.color} Rayleigh calibration: "
-            f"{', '.join(unsupported_sites)}"
+    inversion = args.color in INVERSION_PRODUCTS
+    inversion_sampler = None
+    if inversion:
+        if args.mission != "GNEISS":
+            ap.error("Q and E0 require --mission GNEISS")
+        if args.wavelet_denoising:
+            ap.error("--wavelet-denoising applies only to ASI images, not saved Q/E0")
+        inversion_sampler = InversionIPPSampler(
+            args.inversion_h5, args.color, args.auroral_layer_height_km, args.date
         )
-    if not calibrated_sites:
-        ap.error(f"none of the requested sites has a {args.color} Rayleigh calibration")
-    args.sites = calibrated_sites
-    if args.color == "blue" and (args.mission != "GNEISS" or not set(args.sites).issubset({"ARV", "BVR", "VEE"})):
-        ap.error("--color blue currently supports only --mission GNEISS with sites ARV, BVR, VEE")
-    for site in args.sites:
-        print(
-            f"{site}: calibration factor={calibration_factor(site, args.color):g} R s/count, "
-            f"exposure={exposure_time_s(args.color):g}s"
+        args.auroral_layer_height_km = inversion_sampler.altitude
+        args.sites = []
+    else:
+        validate_color_and_sites(ap, args.mission, args.color, args.sites)
+        calibrated_sites, unsupported_sites = partition_calibrated_sites(
+            [site.upper() for site in args.sites],
+            args.color,
         )
+        if unsupported_sites:
+            print(
+                f"Skipping sites without {args.color} Rayleigh calibration: "
+                f"{', '.join(unsupported_sites)}"
+            )
+        if not calibrated_sites:
+            ap.error(f"none of the requested sites has a {args.color} Rayleigh calibration")
+        args.sites = calibrated_sites
+        if args.color == "blue" and (args.mission != "GNEISS" or not set(args.sites).issubset({"ARV", "BVR", "VEE"})):
+            ap.error("--color blue currently supports only --mission GNEISS with sites ARV, BVR, VEE")
+        for site in args.sites:
+            print(
+                f"{site}: calibration factor={calibration_factor(site, args.color):g} R s/count, "
+                f"exposure={exposure_time_s(args.color):g}s"
+            )
 
     try:
         parse_hhmmss_fractional(args.start)
@@ -399,28 +506,30 @@ def main():
     except ValueError as exc:
         ap.error(str(exc))
     ipp_height_km = float(args.auroral_layer_height_km)
-    skymaps = load_skymaps(
-        selected_sites,
-        color=args.color,
-        mission=args.mission,
-        map_alt_km=ipp_height_km,
-    )
-    build_overlap_masks(skymaps)
+    skymaps = {}
+    if not inversion:
+        skymaps = load_skymaps(
+            selected_sites,
+            color=args.color,
+            mission=args.mission,
+            map_alt_km=ipp_height_km,
+        )
+        build_overlap_masks(skymaps)
 
-    tiff_candidates = {}
-    tiff_metadata = {}
-    for site in ["ARV", "VEE", "BVR"]:
-        if site in selected_sites:
-            tiff_candidates[site] = get_site_tiff_candidates(site, args.date, args.color, mission=args.mission)
+        tiff_candidates = {}
+        tiff_metadata = {}
+        for site in ["ARV", "VEE", "BVR"]:
+            if site in selected_sites:
+                tiff_candidates[site] = get_site_tiff_candidates(site, args.date, args.color, mission=args.mission)
 
-    frame_interval = {
-        "green": FRAME_INTERVAL_SECONDS_GREEN,
-        "red": FRAME_INTERVAL_SECONDS_RED,
-        "blue": 0.90178,
-    }[args.color]
-    for site in ["ARV", "VEE", "BVR"]:
-        if site in tiff_candidates:
-            tiff_metadata[site] = build_tiff_metadata(tiff_candidates[site], frame_interval)
+        frame_interval = {
+            "green": FRAME_INTERVAL_SECONDS_GREEN,
+            "red": FRAME_INTERVAL_SECONDS_RED,
+            "blue": 0.90178,
+        }[args.color]
+        for site in ["ARV", "VEE", "BVR"]:
+            if site in tiff_candidates:
+                tiff_metadata[site] = build_tiff_metadata(tiff_candidates[site], frame_interval)
 
     traj_configs = trajectory_config_tuples(args.mission, date=args.date)
     traj_lookups = {
@@ -441,6 +550,8 @@ def main():
         args.color,
         ipp_height_km,
     )
+    if args.wavelet_denoising and args.output is None:
+        out_path = out_path.with_name(out_path.stem + "_wavelet" + out_path.suffix)
     if not out_path.is_absolute():
         out_path = mission_output_dir(args.mission, color=args.color, date=args.date) / out_path
 
@@ -455,10 +566,10 @@ def main():
         plot_times = [dt.datetime.fromisoformat(row["time"]) for row in rows if row.get("time")]
         plot_output = make_plot_output_path(out_path, None)
         plot_title = (
-            f"Calibrated IPP Brightness vs Time "
+            f"IPP {quantity_label(args.color)} vs Time "
             f"({args.color}, {file_ipp_height_km:g} km IPP layer)"
         )
-        plot_ipps_timeseries(plot_times, rows, receivers, rocket_labels, plot_output, plot_title)
+        plot_ipps_timeseries(plot_times, rows, receivers, rocket_labels, plot_output, plot_title, quantity=args.color)
         print(f"Plotted from existing HDF5 {out_path}")
         return
 
@@ -469,7 +580,24 @@ def main():
     step_idx = 0
     t = start_dt
     calibration_cache = {}
-    calibration_json = json.dumps(calibration_metadata(args.sites, args.color), sort_keys=True)
+    metadata = calibration_metadata(args.sites, args.color)
+    metadata["wavelet_denoising"] = {
+        "enabled": args.wavelet_denoising,
+        "method": "BayesShrink", "mode": "soft", "rescale_sigma": True,
+        "max_shifts": 30 if args.color == "green" else 3,
+        "stage": "native_image_before_calibration_and_ipp_sampling",
+    }
+    if inversion:
+        metadata = {"quantity": args.color, "units": quantity_units(args.color),
+                    "source_file": str(args.inversion_h5), "source_dataset": INVERSION_PRODUCTS[args.color][0],
+                    "mapping_altitude_km": ipp_height_km,
+                    "source_mapping_altitude_km": inversion_sampler.source_altitude,
+                    "apex_remapped": inversion_sampler.apex_remapped,
+                    "apex_model_date": args.date if inversion_sampler.apex_remapped else None,
+                    "values_unchanged_along_field_lines": True,
+                    "sampling": "mean of nearest 25 cells; nearest saved timestamp; no extrapolation"}
+    calibration_json = json.dumps(metadata, sort_keys=True)
+    denoising_cache = {}
     while t <= end_dt:
         step_idx += 1
         time_arg = format_time_arg(t)
@@ -491,21 +619,29 @@ def main():
                     t,
                     frame_interval=frame_interval,
                 )
-                calibrated, _background = calibrate_image_cached(
-                    site,
-                    im_raw,
-                    skymaps[site]["mask"],
-                    args.color,
-                    _site_frame_info["frame_time"],
-                    calibration_cache,
-                    edge_buffer_px=BACKGROUND_EDGE_BUFFER_PX,
-                    elevation=skymaps[site]["elev"],
-                )
+                if args.wavelet_denoising:
+                    calibrated = wavelet_calibrate_cached(
+                        site, im_raw, skymaps[site], args.color,
+                        _site_frame_info["frame_time"], denoising_cache,
+                    )
+                else:
+                    calibrated, _background = calibrate_image_cached(
+                        site,
+                        im_raw,
+                        skymaps[site]["mask"],
+                        args.color,
+                        _site_frame_info["frame_time"],
+                        calibration_cache,
+                        edge_buffer_px=BACKGROUND_EDGE_BUFFER_PX,
+                        elevation=skymaps[site]["elev"],
+                    )
                 if calibrated is not None:
                     imgs_calibrated[site] = calibrated
             except Exception as exc:
                 print(f"{time_arg} {site}: frame load/calibration failed: {exc}")
 
+        if inversion:
+            inversion_sampler.select_time(t)
         rocket_samples = {
             rocket_label: compute_receiver_ipp_samples(
                 receivers,
@@ -513,15 +649,18 @@ def main():
                 skymaps,
                 imgs_calibrated,
                 ipp_height_km,
+                inversion_sampler=inversion_sampler,
             )
             for rocket_label, geo in rocket_geos.items()
         }
 
         row = {
             "time": t.isoformat(),
-            "brightness_units": "Rayleighs",
+            "brightness_units": quantity_units(args.color),
             "calibration_json": calibration_json,
         }
+        if inversion:
+            row["inversion_frame_index"] = inversion_sampler.frame_index
         for rocket_label, samples in rocket_samples.items():
             for sample in samples:
                 acronym = sample["acronym"]
@@ -550,10 +689,10 @@ def main():
     if not args.no_plot:
         plot_output = make_plot_output_path(out_path, None)
         plot_title = (
-            f"Calibrated IPP Brightness vs Time "
+            f"IPP {quantity_label(args.color)} vs Time "
             f"({args.color}, {ipp_height_km:g} km IPP layer)"
         )
-        plot_ipps_timeseries(plot_times, rows, receivers, rocket_labels, plot_output, plot_title)
+        plot_ipps_timeseries(plot_times, rows, receivers, rocket_labels, plot_output, plot_title, quantity=args.color)
 
 
 if __name__ == "__main__":

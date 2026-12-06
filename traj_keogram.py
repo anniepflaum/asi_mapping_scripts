@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build brightness keograms along mission trajectories."""
+"""Build ASI brightness or saved inversion Q/E0 keograms along trajectories."""
 
 import argparse
 import csv
@@ -23,7 +23,8 @@ from core.skymaps import load_skymaps
 import matplotlib as mpl
 import matplotlib.pyplot as plt
 import numpy as np
-from scipy.spatial import cKDTree
+from scipy.spatial import cKDTree, Delaunay
+from core.magnetic import get_mission_apex
 
 from core.calibration import (
     BACKGROUND_EDGE_BUFFER_PX,
@@ -44,6 +45,80 @@ GNEISS_MAGLAT_CSV = mission_output_dir("GNEISS", color="green") / "tg_to_maglat.
 
 
 from core.missions import output_date_prefix
+
+
+DEFAULT_INVERSION_H5 = Path("/Users/anniepflaum/lab317/asispectralinversion/outputs/gneiss_rgb_095000_103000_step0.9s.h5")
+INVERSION_PRODUCTS = {"Q": ("combined/q_mW_m2", "mW m-2", "Energy flux Q (mW/m²)"),
+                      "E0": ("combined/e0_eV", "eV", "Characteristic energy E0 (eV)")}
+
+
+def quantity_units(color):
+    return INVERSION_PRODUCTS[color][1] if color in INVERSION_PRODUCTS else "Rayleighs"
+
+
+def quantity_label(color):
+    return INVERSION_PRODUCTS[color][2] if color in INVERSION_PRODUCTS else "Brightness (Rayleighs)"
+
+
+def inversion_metadata(path, color):
+    with h5py.File(path, "r") as h5:
+        altitude = float(h5.attrs["common_mapping_altitude_km"])
+        lat, lon = np.asarray(h5["gridlat"]), np.asarray(h5["gridlon"])
+        times = [dt.datetime.fromisoformat(value.decode() if isinstance(value, bytes) else str(value))
+                 for value in h5["time_iso"][:]]
+        times = [value.astimezone(dt.timezone.utc).replace(tzinfo=None) if value.tzinfo else value for value in times]
+        seconds = np.asarray([(value - dt.datetime(1970, 1, 1)).total_seconds() for value in times])
+        if not len(seconds) or not np.all(np.isfinite(seconds)) or np.any(np.diff(seconds) <= 0):
+            raise ValueError("Inversion timestamps must be finite and strictly increasing")
+        if lat.ndim != 2 or lat.shape != lon.shape or h5[INVERSION_PRODUCTS[color][0]].shape != (len(times), *lat.shape):
+            raise ValueError("Inversion grid, timestamps, and product shapes do not match")
+        if not np.isfinite(altitude) or altitude <= 0:
+            raise ValueError("Invalid inversion mapping altitude")
+        completed = np.asarray(h5["completed"], dtype=bool) if "completed" in h5 else np.ones(len(times), dtype=bool)
+        if completed.shape != seconds.shape:
+            raise ValueError("Inversion completion flags do not match timestamps")
+        cadence = float(h5.attrs.get("step_seconds", np.median(np.diff(seconds)) if len(seconds) > 1 else 0))
+    return altitude, lat, lon, seconds, completed, cadence
+
+
+def sample_inversion_series(args, traj_data, start_dt, end_dt, info):
+    """Read one saved inversion frame at a time; never extrapolate coverage."""
+    altitude, lat, lon, seconds, completed, cadence = info
+    valid = np.isfinite(lat) & np.isfinite(lon)
+    sampler = build_site_sampler({"inversion": {"lat": lat, "lon": lon, "mask": ~valid}}, "inversion")
+    hull = Delaunay(np.column_stack((lon[valid], lat[valid])))
+    inside = []
+    for traj in traj_data:
+        points = np.column_stack((traj["lons"], traj["lats"]))
+        finite = np.all(np.isfinite(points), axis=1)
+        covered = np.zeros(len(points), dtype=bool)
+        covered[finite] = hull.find_simplex(points[finite]) >= 0
+        inside.append(covered)
+    times, indices = [], []
+    step = dt.timedelta(seconds=args.step)
+    if step <= dt.timedelta(0):
+        raise ValueError("--step must be at least one microsecond")
+    cached_index, frame = None, None
+    with h5py.File(args.inversion_h5, "r") as h5:
+        dataset = h5[INVERSION_PRODUCTS[args.color][0]]
+        t = start_dt
+        while t <= end_dt:
+            target = (t - dt.datetime(1970, 1, 1)).total_seconds()
+            index = int(np.argmin(np.abs(seconds - target)))
+            usable = seconds[0] <= target <= seconds[-1] and completed[index] and abs(seconds[index] - target) <= cadence / 2 + 1e-6
+            if usable and index != cached_index:
+                frame = np.asarray(dataset[index], dtype=float)
+                cached_index = index
+            for traj, covered in zip(traj_data, inside):
+                profile = np.full(traj["lats"].shape, np.nan)
+                if usable and np.any(covered):
+                    profile[covered], _ = sample_profile_from_site(frame, sampler, traj["lats"][covered], traj["lons"][covered])
+                traj["cols"].append(profile)
+            times.append(t)
+            indices.append(index if usable else -1)
+            t += step
+    args.inversion_frame_indices = indices
+    return times
 
 
 def build_output_path(output_arg, mission, date_str, start, end, color):
@@ -219,14 +294,17 @@ def save_keogram_data(
         "time_since_tg_s": np.asarray(time_since_tg, dtype=float),
         "x_limits_s": np.asarray([x_min, x_max], dtype=float),
         "brightness_limits": np.asarray([max(vmin, 1e-6), max(vmax, max(vmin, 1e-6) * 1.0001)], dtype=float),
-        "brightness_units": np.asarray("Rayleighs"),
+        "brightness_units": np.asarray(quantity_units(args.color)),
         "tags": np.asarray([str(panel[-1]) for panel in panels]),
         "metadata_json": np.asarray(
             json.dumps(
                 {
                     "source_data_file": source_data_files,
-                    "brightness_units": "Rayleighs",
-                    "calibration": calibration_metadata(args.sites, args.color),
+                    "brightness_units": quantity_units(args.color),
+                    "calibration": calibration_metadata(args.sites, args.color) if args.color not in INVERSION_PRODUCTS else None,
+                    "quantity": args.color,
+                    "mapping_altitude_km": getattr(args, "mapping_altitude_km", None),
+                    "sampling": "mean of nearest 25 grid cells; nearest saved time; no extrapolation" if args.color in INVERSION_PRODUCTS else "ASI brightness",
                 }
             )
         ),
@@ -250,7 +328,11 @@ def save_keogram_data(
     with h5py.File(data_output_path, "w") as h5:
         h5.attrs["format"] = "trajectory_keogram"
         h5.attrs["schema_version"] = "2.0"
-        h5.attrs["brightness_units"] = "Rayleighs"
+        h5.attrs["brightness_units"] = quantity_units(args.color)
+        h5.attrs["quantity"] = args.color
+        if args.color in INVERSION_PRODUCTS:
+            h5.create_dataset("inversion_frame_index", data=args.inversion_frame_indices)
+            h5.attrs["source_dataset"] = INVERSION_PRODUCTS[args.color][0]
         for name, values in data.items():
             array = np.asarray(values)
             if array.dtype.kind in {"O", "S", "U"}:
@@ -268,7 +350,7 @@ def save_keogram_data(
                 options = {"compression": "gzip", "compression_opts": 4, "shuffle": True}
             dataset = h5.create_dataset(name, data=array, **options)
             if name == "brightness_limits" or name.startswith("brightness_"):
-                dataset.attrs["units"] = "Rayleighs"
+                dataset.attrs["units"] = quantity_units(args.color)
     print(f"Saved keogram data to {data_output_path}")
 
 
@@ -283,7 +365,7 @@ def plot_maglat_keogram(output_path, panels, maglat_by_tag, log_norm, color, col
         "398": "tab:orange",
     }
     image_handle = None
-    image_cmap = choose_image_cmap(colorbar_color, color)
+    image_cmap = choose_image_cmap("viridis" if color in INVERSION_PRODUCTS else colorbar_color, color)
     for ax, panel in zip(axes, panels):
         _time_ax, img, flight_times, line_y, y_bounds, title, _launch_start, tag = panel
         tag = str(tag)
@@ -319,7 +401,7 @@ def plot_maglat_keogram(output_path, panels, maglat_by_tag, log_norm, color, col
 
     axes[-1].set_xlabel("Magnetic Latitude (deg)")
     cbar = fig.colorbar(image_handle, ax=axes, orientation="vertical", shrink=0.95)
-    cbar.set_label("Brightness (Rayleighs)")
+    cbar.set_label(quantity_label(color))
     fig.savefig(output_path, dpi=150)
     plt.close(fig)
     print(f"Saved magnetic-latitude keogram to {output_path}")
@@ -332,9 +414,12 @@ def main():
     ap.add_argument("--end", default=None, help="End time HHMMSS(.fraction); defaults to mission rocket window")
     ap.add_argument("--step", type=float, default=0.3, help="Step size in seconds")
     ap.add_argument("--samples", type=int, default=480, help="Number of equal-time samples along each trajectory")
-    ap.add_argument("--sites", nargs="*", default=None, help="Sites to merge into the keogram")
+    ap.add_argument("--ymin", type=float, default=None, help="Lower flight-time axis limit in seconds since each rocket's launch")
+    ap.add_argument("--ymax", type=float, default=None, help="Upper flight-time axis limit in seconds since each rocket's launch")
+    ap.add_argument("--sites", nargs="*", default=None, help="ASI sites to merge; Q/E0 use the saved combined inversion")
     ap.add_argument("--mission", choices=["GNEISS", "GIRAFF"], default=None, help="Mission dataset to use")
-    ap.add_argument("--color", choices=["green", "red", "blue"], default="green", help="ASI color channel; blue is 4278 Angstrom (GNEISS ARV/BVR/VEE)")
+    ap.add_argument("--color", choices=["green", "red", "blue", "Q", "E0"], default="green", help="ASI channel, or saved GNEISS inversion Q (mW/m²) or E0 (eV)")
+    ap.add_argument("--inversion-h5", type=Path, default=DEFAULT_INVERSION_H5, help="Saved RGB inversion used for --color Q or E0")
     ap.add_argument("--output", default=None, help="Output PNG path")
     ap.add_argument(
         "--data-output",
@@ -342,6 +427,12 @@ def main():
         help="Output HDF5 path for redrawable keogram data; defaults to the PNG path with .h5",
     )
     args = ap.parse_args()
+    for name in ("ymin", "ymax"):
+        value = getattr(args, name)
+        if value is not None and not np.isfinite(value):
+            ap.error(f"--{name} must be finite")
+    if args.ymin is not None and args.ymax is not None and args.ymin >= args.ymax:
+        ap.error("--ymin must be less than --ymax")
     try:
         args.mission, args.date = resolve_mission_and_date(args.mission, args.rocket)
     except ValueError as exc:
@@ -359,23 +450,30 @@ def main():
         args.sites = default_sites(args.mission)
     if args.color == "blue" and (args.mission != "GNEISS" or not set(map(str.upper, args.sites)).issubset({"ARV", "BVR", "VEE"})):
         ap.error("--color blue currently supports only --mission GNEISS with sites ARV, BVR, VEE")
-    validate_color_and_sites(ap, args.mission, args.color, args.sites)
-    args.sites, unsupported_sites = partition_calibrated_sites(
-        [site.upper() for site in args.sites],
-        args.color,
-    )
-    if unsupported_sites:
-        print(
-            f"Skipping sites without {args.color} Rayleigh calibration: "
-            f"{', '.join(unsupported_sites)}"
+    inversion = args.color in INVERSION_PRODUCTS
+    if inversion:
+        if args.mission != "GNEISS":
+            ap.error("Q and E0 are supported only for GNEISS")
+        info = inversion_metadata(args.inversion_h5, args.color)
+        args.mapping_altitude_km = info[0]
+    else:
+        validate_color_and_sites(ap, args.mission, args.color, args.sites)
+        args.sites, unsupported_sites = partition_calibrated_sites(
+            [site.upper() for site in args.sites],
+            args.color,
         )
-    if not args.sites:
-        ap.error(f"none of the requested sites has a {args.color} Rayleigh calibration")
-    for site in args.sites:
-        print(
-            f"{site}: calibration factor={calibration_factor(site, args.color):g} R s/count, "
-            f"exposure={exposure_time_s(args.color):g}s"
-        )
+        if unsupported_sites:
+            print(
+                f"Skipping sites without {args.color} Rayleigh calibration: "
+                f"{', '.join(unsupported_sites)}"
+            )
+        if not args.sites:
+            ap.error(f"none of the requested sites has a {args.color} Rayleigh calibration")
+        for site in args.sites:
+            print(
+                f"{site}: calibration factor={calibration_factor(site, args.color):g} R s/count, "
+                f"exposure={exposure_time_s(args.color):g}s"
+            )
 
     try:
         parse_hhmmss_fractional(args.start)
@@ -393,16 +491,17 @@ def main():
         ap.error("--end must be >= --start")
 
     selected_sites = list(args.sites)
-    skymaps = load_skymaps(set(selected_sites), color=args.color, mission=args.mission)
-    build_overlap_masks(skymaps)
-    samplers = {site: build_site_sampler(skymaps, site) for site in selected_sites if site in skymaps}
+    if not inversion:
+        skymaps = load_skymaps(set(selected_sites), color=args.color, mission=args.mission)
+        build_overlap_masks(skymaps)
+        samplers = {site: build_site_sampler(skymaps, site) for site in selected_sites if site in skymaps}
 
-    frame_interval = {"green": FRAME_INTERVAL_SECONDS_GREEN, "red": FRAME_INTERVAL_SECONDS_RED, "blue": 0.90178}[args.color]
-    tiff_metadata = {}
-    for site in ["ARV", "VEE", "BVR"]:
-        if site in selected_sites:
-            candidates = get_site_tiff_candidates(site, args.date, args.color, mission=args.mission)
-            tiff_metadata[site] = build_tiff_metadata(candidates, frame_interval)
+        frame_interval = {"green": FRAME_INTERVAL_SECONDS_GREEN, "red": FRAME_INTERVAL_SECONDS_RED, "blue": 0.90178}[args.color]
+        tiff_metadata = {}
+        for site in ["ARV", "VEE", "BVR"]:
+            if site in selected_sites:
+                candidates = get_site_tiff_candidates(site, args.date, args.color, mission=args.mission)
+                tiff_metadata[site] = build_tiff_metadata(candidates, frame_interval)
 
     traj_configs = trajectory_config_tuples(args.mission, date=args.date)
     if args.rocket is not None:
@@ -416,6 +515,11 @@ def main():
     traj_data = []
     for key, tag, label, path in traj_configs:
         lookup = build_traj_lookup(str(path), color=args.color, date=args.date)
+        if inversion:
+            apex = get_mission_apex(args.date)
+            lookup["lats"], lookup["lons"], _ = apex.map_to_height(
+                lookup["raw_lats"], lookup["raw_lons"], lookup["raw_alts_km"], args.mapping_altitude_km
+            )
         lats, lons, flight_times = resample_traj_by_time(lookup, args.samples)
         launch_start = get_launch_start_from_traj_csv(str(path))
         launch_dt = parse_date_and_time(args.date, launch_start) if launch_start else None
@@ -438,54 +542,57 @@ def main():
         plot_order = {"398": 0, "397": 1}
         traj_data.sort(key=lambda traj: plot_order.get(str(traj["tag"]), 99))
 
-    times = []
-    calibration_cache = {}
-    step_td = dt.timedelta(seconds=args.step)
-    t = start_dt
-    frame_idx = 0
-    while t <= end_dt:
-        time_arg = format_time_arg(t)
-        imgs_calibrated = {}
-        for site in ["ARV", "VEE", "BVR"]:
-            if site not in selected_sites:
-                continue
-            try:
-                im_raw, frame_info = load_tiff_frame_with_metadata(
-                    site,
-                    tiff_metadata.get(site, []),
-                    t,
-                    frame_interval=frame_interval,
-                )
-                calibrated, _background = calibrate_image_cached(
-                    site,
-                    im_raw,
-                    skymaps[site]["mask"],
-                    args.color,
-                    frame_info["frame_time"],
-                    calibration_cache,
-                    edge_buffer_px=BACKGROUND_EDGE_BUFFER_PX,
-                    elevation=skymaps[site]["elev"],
-                )
-                if calibrated is not None:
-                    imgs_calibrated[site] = calibrated
-            except Exception as exc:
-                print(f"{time_arg} {site}: frame load/calibration failed: {exc}")
+    if inversion:
+        times = sample_inversion_series(args, traj_data, start_dt, end_dt, info)
+    else:
+        times = []
+        calibration_cache = {}
+        step_td = dt.timedelta(seconds=args.step)
+        t = start_dt
+        frame_idx = 0
+        while t <= end_dt:
+            time_arg = format_time_arg(t)
+            imgs_calibrated = {}
+            for site in ["ARV", "VEE", "BVR"]:
+                if site not in selected_sites:
+                    continue
+                try:
+                    im_raw, frame_info = load_tiff_frame_with_metadata(
+                        site,
+                        tiff_metadata.get(site, []),
+                        t,
+                        frame_interval=frame_interval,
+                    )
+                    calibrated, _background = calibrate_image_cached(
+                        site,
+                        im_raw,
+                        skymaps[site]["mask"],
+                        args.color,
+                        frame_info["frame_time"],
+                        calibration_cache,
+                        edge_buffer_px=BACKGROUND_EDGE_BUFFER_PX,
+                        elevation=skymaps[site]["elev"],
+                    )
+                    if calibrated is not None:
+                        imgs_calibrated[site] = calibrated
+                except Exception as exc:
+                    print(f"{time_arg} {site}: frame load/calibration failed: {exc}")
 
-        for traj in traj_data:
-            profile, _site = build_combined_profile(
-                traj["lats"],
-                traj["lons"],
-                imgs_calibrated,
-                samplers,
-                selected_sites,
-            )
-            traj["cols"].append(profile)
-        times.append(t)
+            for traj in traj_data:
+                profile, _site = build_combined_profile(
+                    traj["lats"],
+                    traj["lons"],
+                    imgs_calibrated,
+                    samplers,
+                    selected_sites,
+                )
+                traj["cols"].append(profile)
+            times.append(t)
 
-        frame_idx += 1
-        if frame_idx % 50 == 0:
-            print(f"Processed {frame_idx} frames through {time_arg}")
-        t += step_td
+            frame_idx += 1
+            if frame_idx % 50 == 0:
+                print(f"Processed {frame_idx} frames through {time_arg}")
+            t += step_td
 
     for traj in traj_data:
         traj["img"] = np.column_stack(traj["cols"])
@@ -516,6 +623,12 @@ def main():
         else:
             line_y = build_flight_time_line(times, traj["launch_dt"], traj["lookup"])
             y_bounds = compute_flight_time_bounds(start_dt, end_dt, traj["launch_dt"], traj["lookup"])
+        y_bounds = (
+            y_bounds[0] if args.ymin is None else args.ymin,
+            y_bounds[1] if args.ymax is None else args.ymax,
+        )
+        if y_bounds[0] >= y_bounds[1]:
+            ap.error(f"Invalid flight-time limits for rocket {traj['tag']}: {y_bounds}; require ymin < ymax")
         panels.append(
             (
                 ax,
@@ -523,7 +636,7 @@ def main():
                 traj["flight_times"],
                 line_y,
                 y_bounds,
-                f"{traj['tag']} Trajectory Keogram",
+                f"{traj['tag']} {args.color} Trajectory Keogram" + (f"\n{args.inversion_h5.name}" if inversion else ""),
                 traj["launch_start"],
                 traj["tag"],
             )
@@ -541,7 +654,7 @@ def main():
         "397": "tab:blue",
         "398": "tab:orange",
     }
-    image_cmap = choose_image_cmap("", args.color)
+    image_cmap = choose_image_cmap("viridis" if inversion else "", args.color)
     for ax, img, flight_times, line_y, y_bounds, title, launch_start, tag in panels:
         y_min, y_max = y_bounds
         start_idx = int(np.searchsorted(flight_times, y_min, side="left"))
@@ -550,7 +663,10 @@ def main():
         end_idx = max(start_idx + 1, min(end_idx, len(flight_times)))
         img_to_plot = img[start_idx:end_idx, :]
         flight_times_to_plot = flight_times[start_idx:end_idx]
-        extent = [x_min, x_max, float(y_min), float(y_max)]
+        # Keep image rows at their sampled flight times when changing view limits.
+        half_step = float(flight_times[1] - flight_times[0]) / 2
+        extent = [x_min, x_max, float(flight_times_to_plot[0]) - half_step,
+                  float(flight_times_to_plot[-1]) + half_step]
         image_handle = ax.imshow(
             img_to_plot,
             origin="lower",
@@ -577,15 +693,17 @@ def main():
     axes[-1].set_xlabel("Time since TG (s)")
 
     cbar = fig.colorbar(image_handle, ax=axes, orientation="vertical", shrink=0.95)
-    cbar.set_label("Brightness (Rayleighs)")
+    cbar.set_label(quantity_label(args.color))
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     data_output_path = build_data_output_path(args.data_output, output_path)
-    maglat_by_tag = True
+    maglat_by_tag = None
     if args.mission == "GNEISS":
         maglat_lookup = load_gneiss_maglat_lookup()
         maglat_by_tag = interpolate_maglat_arrays(time_since_tg, [panel[-1] for panel in panels], maglat_lookup)
     source_data_files = [Path(traj["path"]).name for traj in traj_data]
+    if inversion:
+        source_data_files.append(str(args.inversion_h5))
     save_keogram_data(
         data_output_path,
         args,

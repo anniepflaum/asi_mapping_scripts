@@ -7,7 +7,7 @@ or:
     python -m comparisons.plot_gneiss_delta_b
 
 Plot 3 contains filtered magnitude, east, and north delta-B, then green brightness.
-CSV columns are time, magnitude, east, north, up, as in Roger's exports.
+CSV columns are time, optional magnitude, east, north, up, as in Roger's exports.
 Times are converted from each file's attitude t0 header to the shared TG epoch.
 Values are never refiltered or clipped; y limits only restrict the displayed range.
 Each plot is saved with TG and magnetic-latitude x axes (_maglat.png).
@@ -75,22 +75,30 @@ def magnetic_latitudes(times, rocket, lookup, tg_limits=None):
 
 def load_delta_b(path, rocket):
     """Read independent raw/filtered time axes and retain every sample."""
-    with path.open(encoding="utf-8") as stream:
-        header = stream.readline()
+    header = ""
+    with path.open(encoding="utf-8-sig") as stream:
+        for line in stream:
+            if not line.strip():
+                continue
+            if not line.lstrip().startswith("#"):
+                break
+            if "Time since" in line:
+                header = line
+                break
     match = re.search(r"Time since (397|398) t0 \(s\):\s*(\d{2}:\d{2}:\d{2}(?:\.\d+)?)", header)
     if not match or match[1] != rocket:
         raise ValueError(f"Missing or mismatched flight/t0 header in {path}")
-    fields = header.split(",")[1:]
-    if len(fields) != 4 or any(
-        not field.strip().startswith(name)
-        for field, name in zip(fields, ("B_mag", "B_E", "B_N", "B_U"))
-    ):
+    fields = tuple(field.strip().split()[0] for field in header.split(",")[1:] if field.strip())
+    if fields not in (("B_mag", "B_E", "B_N", "B_U"), ("B_E", "B_N", "B_U")):
         raise ValueError(f"Unexpected magnetic column order in {path}")
     origin = dt.datetime.combine(TG.date(), dt.time.fromisoformat(match[2]))
     offset = (origin - TG).total_seconds()
-    data = np.loadtxt(path, delimiter=",", comments="#", ndmin=2)
-    if data.shape[1] != 5 or not np.all(np.isfinite(data[:, 0])):
-        raise ValueError(f"Expected finite times and five columns in {path}")
+    data = np.loadtxt(path, delimiter=",", comments="#", ndmin=2, encoding="utf-8-sig")
+    if data.shape[1] != len(fields) + 1 or not np.all(np.isfinite(data[:, 0])):
+        raise ValueError(f"Expected finite times and {len(fields) + 1} columns in {path}")
+    if len(fields) == 3:
+        # Normalize component-only exports to time, magnitude, east, north, up.
+        data = np.column_stack((data[:, 0], np.linalg.norm(data[:, 1:], axis=1), data[:, 1:]))
     if np.any(np.diff(data[:, 0]) <= 0):
         raise ValueError(f"Times must increase in {path}")
     data[:, 0] += offset
@@ -150,7 +158,7 @@ def finish(fig, axes, title, sources, output, args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     for rocket in ("397", "398"):
-        parser.add_argument(f"--raw-{rocket}", type=Path, default=DATA_DIR / f"deltaB_{rocket}_oct23.csv")
+        parser.add_argument(f"--raw-{rocket}", type=Path, default=DATA_DIR / f"deltaB_{rocket}_9eadj_mountadj_despike_1117.csv")
         parser.add_argument(f"--filtered-{rocket}", type=Path, default=DATA_DIR / f"deltaB_filt_{rocket}_oct23.csv")
     parser.add_argument("--brightness-h5", type=Path, default=BRIGHTNESS)
     parser.add_argument("--maglat-csv", type=Path, default=MAGLAT)

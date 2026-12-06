@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare inversion E0 and Q footprint series with CHIMPS measurements."""
+"""Compare inversion E0 and Q footpoint series with CHIMPS measurements."""
 
 import argparse
 import json
@@ -23,11 +23,11 @@ import numpy as np
 from core.paths import DATA_ROOT, WORKSPACE_DIR
 
 
-DEFAULT_FOOTPRINT_H5 = WORKSPACE_DIR / "asispectralinversion" / "outputs" / "gneiss_rgb_095000_103000_step0.9s_footprints.h5"
+DEFAULT_FOOTPOINT_H5 = WORKSPACE_DIR / "asispectralinversion" / "outputs" / "gneiss_rgb_095000_103000_step0.9s_footpoints.h5"
 DEFAULT_CHIMPS_H5 = DATA_ROOT / "processed" / "gneiss" / "stackplot" / "chimps_397_downgoing_data.h5"
 DEFAULT_BRIGHTNESS_H5 = DATA_ROOT / "processed" / "gneiss" / "stackplot" / "brightness_vs_time_101900_102848_step0p05.h5"
-DEFAULT_OUTPUT = Path(__file__).with_name("compare_chimps_spectra_e0_footprint.png")
-DEFAULT_Q_OUTPUT = Path(__file__).with_name("compare_chimps_total_counts_q_footprint.png")
+DEFAULT_OUTPUT = Path(__file__).with_name("compare_chimps_spectra_e0_footpoint.png")
+DEFAULT_Q_OUTPUT = Path(__file__).with_name("compare_chimps_total_counts_q_footpoint.png")
 
 
 def bin_edges(centers):
@@ -64,22 +64,29 @@ def load_chimps(path):
     return time_s, energy_eV, log_counts, total_counts, metadata
 
 
-def load_footprint_product(path, rocket, product):
+def load_footpoint_product(path, rocket, product):
     product_path = f"rockets/{rocket}/products/{product}"
     with h5py.File(path, "r") as h5:
         if "combined" in h5 and "time_iso" in h5 and "rockets" not in h5:
-            footprint_path = Path(path).with_name(Path(path).stem + "_footprints.h5")
+            footpoint_path = Path(path).with_name(Path(path).stem + "_footpoints.h5")
             raise ValueError(
-                f"{path} contains full inversion grids, not rocket-footprint series. "
-                f"Use --footprint-h5 {footprint_path}. If that file does not exist, "
-                "generate it with asispectralinversion/inversion_footprint.py first."
+                f"{path} contains full inversion grids, not rocket-footpoint series. "
+                f"Use --footpoint-h5 {footpoint_path}. If that file does not exist, "
+                "generate it with asispectralinversion/inversion_footpoint.py first."
             )
         time_s = np.asarray(h5["time_since_tg_s"], dtype=float)
         values = np.asarray(h5[f"{product_path}/mean"], dtype=float)
-        outside = np.asarray(h5[f"{product_path}/outside_footprint"], dtype=bool)
+        group = h5[product_path]
+        # Older saved files retain the original dataset name after file renaming.
+        mask_name = "outside_footpoint"
+        if mask_name not in group:
+            mask_name = "outside_footprint"
+        if mask_name not in group:
+            raise ValueError(f"Missing outside-footpoint validity mask in {path}: {product_path}")
+        outside = np.asarray(group[mask_name], dtype=bool)
     if not (time_s.shape == values.shape == outside.shape):
         raise ValueError(
-            f"Inversion time, {product}, and footprint-mask arrays have different shapes"
+            f"Inversion time, {product}, and footpoint-mask arrays have different shapes"
         )
     valid = np.isfinite(time_s) & np.isfinite(values) & ~outside
     return time_s[valid], values[valid]
@@ -101,10 +108,11 @@ def load_footpoint_brightness(path, rocket, mapped_altitude_km=110):
 
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--footprint-h5", type=Path, default=DEFAULT_FOOTPRINT_H5)
+    parser.add_argument("--footpoint-h5", type=Path, default=DEFAULT_FOOTPOINT_H5)
+    parser.add_argument("--second-footpoint", type=Path, help="Optional second footpoint HDF5; overlay its e0 and Q using its own timestamps")
     parser.add_argument("--chimps-h5", type=Path, default=DEFAULT_CHIMPS_H5)
     parser.add_argument("--brightness-h5", type=Path, default=DEFAULT_BRIGHTNESS_H5)
-    parser.add_argument("--rocket", default="397", help="Rocket group in the footprint file")
+    parser.add_argument("--rocket", default="397", help="Rocket group in the footpoint file")
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
     parser.add_argument("--q-output", type=Path, default=DEFAULT_Q_OUTPUT)
     parser.add_argument("--dpi", type=int, default=200)
@@ -127,14 +135,26 @@ def main():
     xmax = time_s.max() if args.xmax is None else args.xmax
     if xmin >= xmax:
         raise ValueError("The left time limit must be less than the right time limit; set --xmin and --xmax accordingly")
-    e0_time_s, e0_eV = load_footprint_product(
-        args.footprint_h5, args.rocket, "characteristic_energy"
+    e0_time_s, e0_eV = load_footpoint_product(
+        args.footpoint_h5, args.rocket, "characteristic_energy"
     )
     positive_e0 = e0_eV > 0
     e0_time_s, e0_eV = e0_time_s[positive_e0], e0_eV[positive_e0]
-    q_time_s, q_mW_m2 = load_footprint_product(
-        args.footprint_h5, args.rocket, "energy_flux"
+    q_time_s, q_mW_m2 = load_footpoint_product(
+        args.footpoint_h5, args.rocket, "energy_flux"
     )
+
+    second = None
+    if args.second_footpoint is not None:
+        second_e0_time, second_e0 = load_footpoint_product(
+            args.second_footpoint, args.rocket, "characteristic_energy"
+        )
+        positive = second_e0 > 0
+        second_q_time, second_q = load_footpoint_product(
+            args.second_footpoint, args.rocket, "energy_flux"
+        )
+        second = (second_e0_time[positive], second_e0[positive], second_q_time, second_q)
+    primary_label = f" ({args.footpoint_h5.name})" if second is not None else ""
 
     limits = metadata.get("log10_counts_limits", [0.0, 4.5])
     fig, ax = plt.subplots(figsize=(12, 6), layout="constrained")
@@ -156,7 +176,7 @@ def main():
         np.log10(e0_eV),
         color="white",
         linewidth=2.5,
-        label=r"Inversion $e_0$ at 397 footprint",
+        label=rf"Inversion $e_0$ at {args.rocket} footpoint" + primary_label,
         zorder=3,
     )[0]
     # A thin dark underlay keeps the white curve visible in low-count regions.
@@ -175,7 +195,7 @@ def main():
         q_mW_m2,
         color="tab:blue",
         linewidth=2.0,
-        label=r"Inversion $Q$ at 397 footprint",
+        label=rf"Inversion $Q$ at {args.rocket} footpoint" + primary_label,
         zorder=4,
     )[0]
     spectrum_q_ax.set_ylabel(
@@ -183,8 +203,23 @@ def main():
     )
     spectrum_q_ax.tick_params(axis="y", labelcolor="tab:blue")
 
+    spectrum_lines = [e0_line, spectrum_q_line]
+    if second is not None:
+        e_time, e_values, q_time, q_values = second
+        second_label = args.second_footpoint.name
+        ax.plot(e_time, np.log10(e_values), color="black", linewidth=4, linestyle="--", zorder=2)
+        spectrum_lines.append(ax.plot(
+            e_time, np.log10(e_values), color="cyan", linewidth=2.5, linestyle="--",
+            label=rf"Inversion $e_0$ ({second_label})", zorder=3,
+        )[0])
+        spectrum_q_ax.plot(q_time, q_values, color="white", linewidth=3.5, linestyle="--", zorder=3)
+        spectrum_lines.append(spectrum_q_ax.plot(
+            q_time, q_values, color="tab:orange", linewidth=2, linestyle="--",
+            label=rf"Inversion $Q$ ({second_label})", zorder=4,
+        )[0])
+
     ax.set_title(
-        r"CHIMPS 36.397 Downgoing Electrons with Inversion $e_0$ and $Q$ Footprints",
+        r"CHIMPS 36.397 Downgoing Electrons with Inversion $e_0$ and $Q$ Footpoints",
         fontweight="bold",
     )
     ax.set_xlabel("Time since TG (s)")
@@ -197,8 +232,8 @@ def main():
     ax.set_xlim(xmin, xmax)
     ax.set_ylim(*np.log10([energy_eV.min(), energy_eV.max()]))
     ax.legend(
-        [e0_line, spectrum_q_line],
-        [e0_line.get_label(), spectrum_q_line.get_label()],
+        spectrum_lines,
+        [line.get_label() for line in spectrum_lines],
         loc="upper right",
         framealpha=0.9,
     )
@@ -230,10 +265,17 @@ def main():
         q_mW_m2,
         color="tab:blue",
         linewidth=1.5,
-        label=r"Inversion $Q$ at 397 footprint",
+        label=rf"Inversion $Q$ at {args.rocket} footpoint" + primary_label,
     )[0]
     q_ax.set_ylabel(r"Inversion $Q$ (mW m$^{-2}$)", color="tab:blue")
     q_ax.tick_params(axis="y", labelcolor="tab:blue")
+
+    counts_lines = [counts_line, q_line]
+    if second is not None:
+        counts_lines.append(q_ax.plot(
+            second[2], second[3], color="tab:orange", linewidth=1.5, linestyle="--",
+            label=rf"Inversion $Q$ ({args.second_footpoint.name})",
+        )[0])
 
     brightness_ax = counts_ax.twinx()
     brightness_ax.spines["right"].set_position(("axes", 1.11))
@@ -255,13 +297,10 @@ def main():
         r"CHIMPS 36.397 Total Counts, Inversion $Q$, and Footpoint Brightness",
         fontweight="bold",
     )
+    counts_lines.append(brightness_line)
     counts_ax.legend(
-        [counts_line, q_line, brightness_line],
-        [
-            counts_line.get_label(),
-            q_line.get_label(),
-            brightness_line.get_label(),
-        ],
+        counts_lines,
+        [line.get_label() for line in counts_lines],
         loc="upper right",
     )
     fig.subplots_adjust(right=0.82)

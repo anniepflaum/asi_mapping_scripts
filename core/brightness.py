@@ -35,7 +35,7 @@ def zero_brightness_sample(site, d2, closest_idx=None):
         "n_pixels": 0,
         "row": int(rr),
         "col": int(cc),
-        "outside_footprint": True,
+        "outside_footpoint": True,
     }
 
 
@@ -43,7 +43,7 @@ def sample_raw_brightness_at_latlon(site, lat0, lon0, skymaps, imgs_raw):
     """
     Sample image brightness at (lat0, lon0) using the mean of the 25 closest
     valid pixels for a site. Values retain the units of the supplied image.
-    Returns zero brightness when the point is outside the mapped ASI footprint.
+    Returns zero brightness when the point is outside the mapped ASI footpoint.
     """
     if site not in skymaps or site not in imgs_raw:
         return None
@@ -85,7 +85,7 @@ def sample_raw_brightness_at_latlon(site, lat0, lon0, skymaps, imgs_raw):
         "n_pixels": int(k),
         "row": int(rr),
         "col": int(cc),
-        "outside_footprint": False,
+        "outside_footpoint": False,
     }
 
 
@@ -100,7 +100,7 @@ def best_rocket_brightness(lat0, lon0, skymaps, imgs_raw):
             samples.append(sample)
     if not samples:
         return None
-    in_footprint = [sample for sample in samples if not sample.get("outside_footprint", False)]
-    if in_footprint:
-        return min(in_footprint, key=lambda item: item["distance_deg"])
+    in_footpoint = [sample for sample in samples if not sample.get("outside_footpoint", False)]
+    if in_footpoint:
+        return min(in_footpoint, key=lambda item: item["distance_deg"])
     return min(samples, key=lambda item: item["distance_deg"])

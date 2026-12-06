@@ -563,8 +563,8 @@ def main():
                         if lat is not None and lon is not None
                         else None
                     )
-                    outside_footprint = bool(sample and sample.get("outside_footprint", False))
-                    if sample and not outside_footprint:
+                    outside_footpoint = bool(sample and sample.get("outside_footpoint", False))
+                    if sample and not outside_footpoint:
                         plot_value = sample["brightness"]
                     else:
                         plot_value = None
@@ -572,7 +572,7 @@ def main():
                     sample = None
                     plot_value = None
                 alt_prefix = alt_column_prefix(csv_key, alt)
-                row[f"{alt_prefix}_brightness"] = f"{sample['brightness']:.3f}" if sample and not outside_footprint else ""
+                row[f"{alt_prefix}_brightness"] = f"{sample['brightness']:.3f}" if sample and not outside_footpoint else ""
                 series_key = f"{csv_key}_{format_alt_token(alt)}"
                 if series_key in plot_series:
                     plot_series[series_key].append(plot_value)

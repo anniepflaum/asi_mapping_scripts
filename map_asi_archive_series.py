@@ -16,6 +16,9 @@ import argparse
 import datetime as dt
 import io
 import math
+import multiprocessing
+import traceback
+from concurrent.futures import ProcessPoolExecutor, as_completed
 import os
 import shutil
 import sys
@@ -72,14 +75,20 @@ def series_output_dir(args):
     end_token = sanitize_time_for_filename(args.end)
     step_token = format_step_token(args.step)
     folder_name = f"{wavelength_token(args.color, args.red_wavelength)}_{sites_str}_{output_date_prefix(args.mission, args.date)}{start_token}_to_{end_token}_step_{step_token}"
+    if args.featherplot:
+        folder_name += f"_{args.featherplot.replace('-', '_')}_feather"
+    if args.plot_ipps:
+        folder_name += "_ipps"
     return mission_output_dir(args.mission, color=args.color, date=args.date) / folder_name
 
 
 def frame_output_path(args, time_arg):
     sites_str = "_".join(effective_sites(args))
-    feather_suffix = "_feather" if args.featherplot else ""
+    feather_suffix = f"_{args.featherplot.replace('-', '_')}_feather" if args.featherplot else ""
     time_token = sanitize_time_for_filename(time_arg)
     render_suffix = "" if args.render_mode == "auto" else f"_{args.render_mode}"
+    if args.color in {"Q", "E0"}:
+        return mission_output_dir(args.mission, color=args.color, date=args.date) / f"inversion_{args.color}{feather_suffix}_{sites_str}_{time_token}.png"
     filename = (
         f"calibrated_{args.color}{feather_suffix}_{sites_str}_{output_date_prefix(args.mission, args.date)}{time_token}"
         f"{render_suffix}.png"
@@ -102,6 +111,8 @@ def build_map_args(args, time_arg):
     map_args = [
         "--time",
         time_arg,
+        "--date",
+        args.date,
         "--mission",
         args.mission,
         "--color",
@@ -115,6 +126,8 @@ def build_map_args(args, time_arg):
         "--render-mode",
         args.render_mode,
     ]
+    if args.color in {"Q", "E0"}:
+        map_args.extend(["--inversion-h5", str(args.inversion_h5)])
     if args.rocket is not None:
         map_args.extend(["--rocket", args.rocket])
     if args.sites is not None:
@@ -129,24 +142,74 @@ def build_map_args(args, time_arg):
         map_args.append("--plot-receivers")
     if args.plot_ipps:
         map_args.append("--plot-ipps")
+    if args.hide_traj:
+        map_args.append("--hide-traj")
     if args.plot_geodetic_traj:
         map_args.append("--plot-geodetic-traj")
     if args.featherplot:
-        map_args.extend(["--featherplot", "--featherplot-highlight-count", str(max(1, math.ceil(args.step)))])
+        map_args.extend([f"--{args.featherplot}-featherplot", "--featherplot-highlight-count", str(max(1, math.ceil(args.step)))])
     if args.plot_ezie:
         map_args.append("--plot-ezie")
     return map_args
 
 
+def render_series_frame(args, time_arg, output_dir):
+    """Render in an isolated process, retaining caches for its subsequent frames."""
+    stdout, stderr = io.StringIO(), io.StringIO()
+    try:
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            source_path = map_asi_archive.main(build_map_args(args, time_arg))
+            destination = move_frame_to_series_dir(args, time_arg, output_dir, source_path)
+    except (Exception, SystemExit):
+        raise RuntimeError(
+            f"Frame {time_arg} failed:\n{stdout.getvalue()}{stderr.getvalue()}"
+            f"\n{traceback.format_exc()}"
+        ) from None
+    return time_arg, destination, stdout.getvalue(), stderr.getvalue()
+
+
+def completed_frames(args, times, output_dir):
+    workers = min(args.workers, len(times))
+    if workers == 1:
+        for time_arg in times:
+            yield render_series_frame(args, time_arg, output_dir)
+        return
+    # Spawn avoids sharing Matplotlib and native-library state across processes.
+    # Limit native math threads so each process does not occupy every CPU.
+    thread_vars = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB_MAXIMUM_THREADS")
+    previous = {name: os.environ.get(name) for name in thread_vars}
+    try:
+        for name in thread_vars:
+            os.environ[name] = "1"
+        with ProcessPoolExecutor(max_workers=workers, mp_context=multiprocessing.get_context("spawn")) as pool:
+            futures = [pool.submit(render_series_frame, args, time_arg, output_dir) for time_arg in times]
+            try:
+                for future in as_completed(futures):
+                    yield future.result()
+            except BaseException:
+                for future in futures:
+                    future.cancel()
+                raise
+    finally:
+        for name, value in previous.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("--date", default="20260210", help="UTC image date in YYYYMMDD format (default: 20260210)")
     ap.add_argument("--rocket", choices=["397", "398", "380", "381"], default=None, help="Rocket ID used to select the ASI image date")
     ap.add_argument("--start", default=None, help="Start time HHMMSS(.fraction); defaults to mission rocket window")
     ap.add_argument("--end", default=None, help="End time HHMMSS(.fraction); defaults to mission rocket window")
+    ap.add_argument("--workers", type=int, default=4, help="Parallel frame processes (default: 4); use 1 for serial rendering")
     ap.add_argument("--step", type=float, default=10.0, help="Cadence in seconds")
     ap.add_argument("--sites", nargs="*", default=None, help="Sites to pass to map_asi_archive.py")
     ap.add_argument("--mission", choices=["GNEISS", "GIRAFF"], default=None, help="Mission dataset to use")
-    ap.add_argument("--color", choices=["green", "red", "blue"], default="green", help="ASI color channel; blue is 4278 Angstrom (GNEISS ARV/BVR/VEE)")
+    ap.add_argument("--color", type=lambda value: {"q": "Q", "e0": "E0", "rbg": "rgb"}.get(value.lower(), value.lower()), choices=["green", "red", "blue", "rgb", "Q", "E0"], default="green", help="ASI channel or saved GNEISS inversion Q (mW/m²) / E0 (eV); q/e0 accepted; rgb (alias rbg): red 180 km via Apex to 110 km, green/blue 110 km")
+    ap.add_argument("--inversion-h5", type=Path, default=Path("/Users/anniepflaum/lab317/asispectralinversion/outputs/gneiss_rgb_095000_103000_step0.9s.h5"), help="Saved combined inversion for Q/E0")
     ap.add_argument("--red-wavelength", choices=["6300", "8446"], default="6300", help="Red-channel wavelength directory to pass through to map_asi_archive.py")
     ap.add_argument(
         "--bounds",
@@ -167,14 +230,17 @@ def main():
     ap.add_argument("--pretty", action="store_true", help="Use Cartopy plotting")
     ap.add_argument("--plot-receivers", action="store_true", help="Pass --plot-receivers through to map_asi_archive.py")
     ap.add_argument("--plot-ipps", action="store_true", help="Pass --plot-ipps through to map_asi_archive.py")
+    ap.add_argument("--hide-traj", action="store_true", help="Hide trajectory lines, payload markers, and the legend")
     ap.add_argument("--plot-geodetic-traj", action="store_true", help="Pass --plot-geodetic-traj through to map_asi_archive.py")
-    ap.add_argument("--featherplot", action="store_true", help="Overlay feathers and highlight step nearest vectors per rocket (fractional steps round up)")
+    feathers = ap.add_mutually_exclusive_group()
+    feathers.add_argument("--e-b-featherplot", dest="featherplot", action="store_const", const="e-b", help="Overlay ExB feathers; highlight step nearest vectors per rocket")
+    feathers.add_argument("--delta-b-featherplot", dest="featherplot", action="store_const", const="delta-b", help="Overlay delta-B feathers; highlight step nearest vectors per rocket")
     ap.add_argument("--plot-ezie", action="store_true", help="Pass --plot-ezie through to map_asi_archive.py")
     ap.add_argument(
         "--render-mode",
         choices=["auto", "pcolor", "pcolormesh", "points", "regrid"],
-        default="auto",
-        help="ASI rendering method passed to map_asi_archive.py",
+        default="pcolormesh",
+        help="ASI rendering method passed to map_asi_archive.py (default: pcolormesh)",
     )
     ap.add_argument(
         "--verbose",
@@ -183,13 +249,18 @@ def main():
     )
     args = ap.parse_args()
     try:
-        args.mission, args.date = resolve_mission_and_date(args.mission, args.rocket)
+        args.mission, _ = resolve_mission_and_date(args.mission, args.rocket)
+        if len(args.date) != 8 or not args.date.isdigit():
+            raise ValueError("--date must be a valid YYYYMMDD date")
+        dt.datetime.strptime(args.date, "%Y%m%d")
     except ValueError as exc:
         ap.error(str(exc))
-    if args.color == "blue":
+    if args.color in {"Q", "E0"} and args.mission != "GNEISS":
+        ap.error("Q/E0 require --mission GNEISS")
+    if args.color in {"blue", "rgb"}:
         sites = args.sites if args.sites is not None else default_sites(args.mission)
         if args.mission != "GNEISS" or not set(map(str.upper, sites)).issubset({"ARV", "BVR", "VEE"}):
-            ap.error("--color blue currently supports only --mission GNEISS with sites ARV, BVR, VEE")
+            ap.error("--color blue/rgb currently supports only --mission GNEISS with sites ARV, BVR, VEE")
     if not (NORMALIZATION_LOWER_PERCENTILE < args.vmax <= 100):
         ap.error(f"--vmax must be > {NORMALIZATION_LOWER_PERCENTILE:g} and <= 100")
     default_start, default_end = default_time_range(
@@ -211,6 +282,8 @@ def main():
         parse_hhmmss_fractional(args.end)
     except ValueError as exc:
         ap.error(str(exc))
+    if args.workers < 1:
+        ap.error("--workers must be >= 1")
     if args.step <= 0:
         ap.error("--step must be > 0")
     if args.bounds is not None and args.bounds != ["traj"]:
@@ -234,33 +307,32 @@ def main():
     output_dir.mkdir(parents=True, exist_ok=True)
     print(f"Saving series frames to {output_dir}")
 
-    step_idx = 0
+    times = []
     step_td = dt.timedelta(seconds=args.step)
+    if step_td <= dt.timedelta(0):
+        ap.error("--step must be at least one microsecond")
     t = start_dt
-    print_progress(0, total_steps, format_time_arg(start_dt))
     while t <= end_dt:
-        time_arg = format_time_arg(t)
-        frame_stdout = io.StringIO()
-        frame_stderr = io.StringIO()
-        try:
-            with redirect_stdout(frame_stdout), redirect_stderr(frame_stderr):
-                source_path = map_asi_archive.main(build_map_args(args, time_arg))
-        except Exception:
-            clear_progress_line()
-            sys.stdout.write(frame_stdout.getvalue())
-            sys.stderr.write(frame_stderr.getvalue())
-            raise
-        destination_path = move_frame_to_series_dir(
-            args, time_arg, output_dir, source_path=source_path
-        )
-        if args.verbose:
-            clear_progress_line()
-            sys.stdout.write(frame_stdout.getvalue())
-            sys.stderr.write(frame_stderr.getvalue())
-            print(f"Moved frame to {destination_path}")
-        step_idx += 1
-        print_progress(step_idx, total_steps, time_arg)
+        times.append(format_time_arg(t))
         t += step_td
+    if len(set(times)) != len(times):
+        ap.error("--step produces duplicate frame timestamps; increase it")
+    total_steps = len(times)
+    print(f"Rendering {total_steps} frames with {min(args.workers, total_steps)} worker(s)")
+    step_idx = 0
+    print_progress(0, total_steps, times[0])
+    try:
+        for time_arg, destination_path, stdout, stderr in completed_frames(args, times, output_dir):
+            if args.verbose:
+                clear_progress_line()
+                sys.stdout.write(stdout)
+                sys.stderr.write(stderr)
+                print(f"Moved frame to {destination_path}")
+            step_idx += 1
+            print_progress(step_idx, total_steps, time_arg)
+    except BaseException:
+        clear_progress_line()
+        raise
     print(f"Saved {step_idx} frames to {output_dir}")
 
 
